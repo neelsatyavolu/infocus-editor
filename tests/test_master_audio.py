@@ -161,3 +161,26 @@ def test_the_expander_follows_the_segments_own_noise_floor():
     quiet = stereo(0.001 * rng.normal(size=SR))
     loud = stereo(0.01 * rng.normal(size=SR))
     assert master_audio.noise_floor_db(loud) - master_audio.noise_floor_db(quiet) == pytest.approx(20, abs=1)
+
+
+def test_a_take_with_no_pauses_keeps_its_quiet_speech():
+    # Talk throughout, the second half 20 dB louder: the 10th percentile lands on the quiet half, which an expander
+    # set from it would turn down. No pauses, no expander.
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    t = np.arange(6 * SR) / SR
+    x = stereo(voiced(6, 0.03) * np.where(t < 3, 1.0, 10.0))
+    y = master_audio.denoise(x)
+
+    def db(a):
+        return 10 * np.log10(np.mean(a ** 2) + 1e-12)
+    quiet = slice(int(0.5 * SR), int(2.5 * SR))
+    assert abs(db(y[quiet, 0]) - db(x[quiet, 0])) < 1.5
+
+
+def test_a_loud_segment_never_asks_for_an_out_of_range_gate():
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    t = np.arange(SR) / SR
+    y = master_audio.denoise(stereo(0.5 * np.sin(2 * np.pi * 1000 * t)))
+    assert len(y) > 0.99 * SR
