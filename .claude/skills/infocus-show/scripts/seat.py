@@ -19,6 +19,8 @@ LIP_PANEL = 5                                 # px from the lip's highlight down
 SETTLED = {"s": 0.10, "x": 30, "y": 4}       # a camera this close to seated is left alone (no needless resampling)
 SCALE_RANGE = (0.8, 1.25)
 SHARE_PX, SHARE_SCALE = 24, 0.04              # takes this close to their camera's median share it
+SPREAD_MIN = 20                               # px a cut-off pair must be off balance before one anchor is moved
+SPREAD_MAX = 200                              # px at most one anchor of a pair moves on their own
 
 
 def edge_y(curve, x):
@@ -216,6 +218,59 @@ def fit(geom, boxes, touch, alphas, rest=None):
             f"crop {crop}; "
             f"wanted scale {wanted:.3f}")
     return s, tx, ty, note + f"; touches {[k for k, v in touch.items() if v]}"
+
+
+def face_centres(boxes, n):
+    """Median centre x of each of the n biggest faces, left to right, over the sampled frames; None if never found."""
+    per = [sorted(sorted(b, key=lambda r: -r[2])[:n], key=lambda r: r[0]) for b in boxes if len(b) >= n]
+    if not per:
+        return None
+    arr = np.array(per, np.float32)
+    return [float(v) for v in np.median(arr[:, :, 0] + arr[:, :, 2] / 2, 0)]
+
+
+def spread_pairs(takes, back_of):
+    """A green-screen two-shot whose camera cut one anchor off at a side (12-02-2026: Sumedh's elbow ran off the
+    left edge 43% of the show) can't be centred: moving them in would show the cut. Instead the other anchor moves
+    out on their own, to as far from their edge as the cut anchor is from theirs, so the pair sits balanced on the
+    set. Down too, by how much the table's back edge drops under them, so their body doesn't float. Takes carry
+    "pair": {"faces": [x, x], "extent": [left, right], "touch": [left, right]} in recording pixels; `back_of(cam)`
+    is that camera's table back edge. Run it after share_transforms and settle. Returns new dicts, with "split":
+    {"x": recording column between the anchors, "side": the side that moves, "dx", "dy"} where it applies."""
+    out = [dict(t) for t in takes]
+    groups = {}
+    for i, t in enumerate(out):
+        if t.get("green") and t.get("pair") and t.get("found"):
+            groups.setdefault((t["recording"], t["cam"]), []).append(i)
+    for members in groups.values():
+        pairs = [out[i]["pair"] for i in members]
+        lefts, rights = sum(p["touch"][0] for p in pairs), sum(p["touch"][1] for p in pairs)
+        if lefts == rights:
+            continue
+        cut_left = lefts > rights                                    # the side the camera cut off most
+        ds, rooms = [], []
+        for i in members:
+            t, p = out[i], out[i]["pair"]
+            f0, f1 = (t["s"] * c + t["tx"] for c in p["faces"])
+            l, r = (t["s"] * e + t["tx"] for e in p["extent"])
+            ds.append((W - f1) - f0)
+            if not p["touch"][1 if cut_left else 0]:                 # already cut on the moving side: no limit
+                rooms.append(W - 1 - FRAME_MARGIN - r if cut_left else l - FRAME_MARGIN)
+        rooms = rooms or [SPREAD_MAX]
+        d = float(np.median(ds))
+        room = float(np.median(rooms))      # a gesture in one take may then reach past the edge: out of shot, no cut
+        d = min(d, room, SPREAD_MAX) if cut_left else max(d, -room, -SPREAD_MAX)
+        if (d if cut_left else -d) < SPREAD_MIN:
+            continue
+        t0 = out[members[0]]
+        split = float(np.median([np.mean(p["faces"]) for p in pairs]))
+        edge = float(np.median([p["extent"][1 if cut_left else 0] for p in pairs]))
+        xs = t0["s"] * np.linspace(*sorted((split, edge)), 32) + t0["tx"]
+        back = back_of(t0["cam"])
+        dy = float(np.max(edge_y(back, xs + d) - edge_y(back, xs)))
+        for i in members:
+            out[i]["split"] = {"x": split, "side": "right" if cut_left else "left", "dx": d, "dy": dy}
+    return out
 
 
 def settle(takes):

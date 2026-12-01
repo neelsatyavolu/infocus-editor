@@ -245,3 +245,14 @@ def test_an_agent_seat_is_judged_by_its_own_scale():
     e = recomposite.apply_seats([{"id": "l", "s": 1.4, "tx": 0.0, "ty": 0.0, "wanted": 1.4}],
                                 {"l": {"id": "l", "seat": {"scale": 1.0, "x": 0, "y": 0}}})[0]
     assert e["wanted"] == 1.0
+
+
+def test_a_spread_pairs_moving_anchor_takes_their_side_and_their_own_reaching_arm():
+    split = {"x": 960.0, "side": "right", "dx": 70.0, "dy": 7.0}
+    neel = {"ls": [1300, 500, 0.9], "rs": [1600, 500, 0.9], "le": [1250, 700, 0.9], "lw": [1000, 750, 0.9],
+            "re": [1650, 700, 0.9], "rw": [1600, 850, 0.9]}
+    m = recomposite.moving_mask([neel], (1080, 1920), (0, 0), split)
+    assert m[500, 1500] > 0.99 and m[500, 400] < 0.01                # sides
+    assert m[750, 900] > 0.9                                         # his hand reaching across the gap
+    still = recomposite.moving_mask([], (1080, 1920), (0, 0), {**split, "side": "left"})
+    assert still[500, 400] > 0.99 and still[500, 1500] < 0.01

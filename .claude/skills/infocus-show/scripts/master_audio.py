@@ -2,7 +2,7 @@
 
 build_ffmpeg.py puts these finished WAVs on the program audio, cut to picture. Per program segment, written to <show_dir>/Audio/<id>.wav:
   - anchor segments (source): declipping when the recording has flat tops (a mic too hot at the board), then
-    dynamic normalization (evens out quiet vs loud mics, even within a two-shot, without pumping room noise), a gentle 3:1 voice compressor (mics differ in crest factor: one anchor's peaks
+    room-noise reduction (rumble, hiss, and the pauses pulled down), then dynamic normalization (evens out quiet vs loud mics, even within a two-shot, without pumping room noise), a gentle 3:1 voice compressor (mics differ in crest factor: one anchor's peaks
     sat 8 dB over her average, the other's 14 dB, so a -6 dBFS peak alone left them 5 dB apart), a trim so every
     segment has the same integrated loudness, then a limiter at the peak ceiling so plosives/laughs never pass it
   - packages (file segments with "audio": "match"): matched to the anchors' loudness, then the same limiter
@@ -63,6 +63,30 @@ DECLIP_PASS = "adeclip=w=55:o=75:a=8:t=1"
 DECLIP = f"{DECLIP_PASS},{DECLIP_PASS}"
 DECLIP_MIN_PCT = 0.05      # under this, a few flat samples are chance; leave the audio alone
 HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
+
+
+# Room noise (12-02-2026: HVAC rumble under 200 Hz plus hiss, about -53 dB under speech at -17 dB) that LEVEL then
+# lifts in every pause. A high-pass takes the rumble, afftdn the steady hiss, and a soft expander pulls the pauses down
+# (2:1, at most 20 dB) from GATE_OVER_FLOOR above the segment's own noise floor, so a quiet mic is never gated. On that
+# show the pauses came out 15 dB quieter and speech level didn't change.
+DENOISE = "highpass=f=80:p=2,afftdn=nr=20:nf=-40:tn=1"
+GATE_OVER_FLOOR = 12       # dB over the noise floor where the expander lets go
+NOISE_WINDOW = SR // 10    # 100 ms windows; the quietest 10% of them are the noise floor
+
+
+def noise_floor_db(x):
+    """The segment's noise floor: the 10th percentile of its 100 ms RMS levels, in dBFS."""
+    n = len(x) // NOISE_WINDOW
+    if not n:
+        return -120.0
+    rms = np.sqrt((x[:n * NOISE_WINDOW].reshape(n, NOISE_WINDOW, -1) ** 2).mean((1, 2)))
+    return float(20 * np.log10(np.percentile(rms, 10) + 1e-9))
+
+
+def denoise(x):
+    """The DENOISE chain plus an expander set from this segment's noise floor."""
+    threshold = 10 ** ((noise_floor_db(x) + GATE_OVER_FLOOR) / 20)
+    return filt(x, f"{DENOISE},agate=threshold={threshold:.6f}:ratio=2:range=0.1:attack=5:release=250")
 
 
 def clipped_pct(x):
@@ -139,6 +163,7 @@ def main():
             declipped = clipped >= DECLIP_MIN_PCT
             if declipped:
                 raw = filt(raw, DECLIP)
+            raw = denoise(raw)
             measured = loudness(filt(raw, f"{LEVEL},{limiter(cfg['peak_dbfs'])}"))
             trim = cfg["dialogue_lufs"] - measured if measured > SILENT_LUFS else 0.0
             x = filt(raw, f"{LEVEL},volume={trim:.2f}dB,{limiter(cfg['peak_dbfs'])}")

@@ -35,9 +35,9 @@ from anchor_alpha import (CARD_INK, POSE_MIN, alpha_for, arm_mask, behind_table,
 from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, load_edl,  # noqa: E402
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
-from green_screen import despill, green_alpha, is_green_take, key_lead  # noqa: E402
-from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, edge_y, edges_touched, fit,  # noqa: E402
-                  settle, share_transforms)
+from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead  # noqa: E402
+from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched,  # noqa: E402
+                  face_centres, fit, settle, share_transforms, spread_pairs)
 from virtual_set import SET_KEY, geometry, recorded_theme, set_image  # noqa: E402
 
 SAMPLES = 6
@@ -46,6 +46,9 @@ MIN_FACE_SHARE = 0.5                          # of the sampled frames, where eve
 MATTE_JUMP, MATTE_JUMP_SHARE = 0.25, 0.05     # a frame whose matte area is 25% off the take's median is a jump
 CLEAN_SHARE = 0.25                            # sample around old graphics only if this much of the take is free of them
 MAX_EMPTY_SHARE = 0.10                        # frames with no anchor at all (a switcher flash) are held, up to this
+SPLIT_FEATHER = 8                             # px the seam between a spread pair's two anchors fades over
+BOTTOM_CUT_PX = 16                            # source rows this near a green frame's bottom are where the camera cut
+                                              # the anchor off: only those go behind the table's front panel
 COLOR = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
 
 
@@ -338,10 +341,15 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     geom = geometry(cam, theme)
     poses = [arm_poses(path, t + offset, 1)[0] for t in picks]
     s, tx, ty, note = fit(geom, boxes, touch, alphas, elbows(poses, boxes, keep))
+    faces = face_centres(boxes, keep) if green and keep == 2 else None
+    pair = None
+    if faces:
+        left, right = body_extent(np.max(np.stack(alphas), 0) > 0.5)
+        pair = {"faces": faces, "extent": [left, right], "touch": [bool(touch["left"]), bool(touch["right"])]}
     heights = [r[3] for b in boxes if len(b) >= keep for r in sorted(b, key=lambda r: -r[2])[:keep]]
     wanted = geom["seats"]["h"] / float(np.median(heights)) if heights else None
     return {"id": seg["id"], "recording": recording_of(edl, seg)["id"], "cam": cam, "recorded_theme": recorded,
-            "green": green, "key": key, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
+            "green": green, "key": key, "pair": pair, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
             "found": sum(len(b) >= keep for b in boxes), "samples": len(idx), "wanted": wanted}
 
 
@@ -426,7 +434,7 @@ def render_chunk(job):
             vis = blend(vis, rv, m)
             olds = []
         a_full, area = None, 0
-        box = roi(vis)
+        box = roi(vis, GREEN_ROI_PAD) if job["green"] else roi(vis)
         if box is not None:
             # All the work happens in the box around the anchor, then in where that box lands once moved.
             y0, y1, x0, x1 = box
@@ -438,22 +446,37 @@ def render_chunk(job):
                               tex=tex[crop] if known else None)
             a, area = cut_and_measure(a, [(bx0 - x0, by0 - y0, bx1 - x0, by1 - y0) for bx0, by0, bx1, by1 in olds])
             # The table top goes in front: under its back edge (where it lands once moved) only arms and hands stay.
-            xs = np.arange(x0, x1, dtype=np.float32)
-            edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
-            a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
+            # On a green screen the real table already hides the body: what's below it is on the table top, and the
+            # pose misses clasped hands often enough that cutting to it made them vanish.
+            if not job["green"]:
+                xs = np.arange(x0, x1, dtype=np.float32)
+                edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
+                a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
             if job["green"]:
                 fg = despill(f[crop], a).astype(np.float32) * a[..., None]
             else:
                 fg = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
-            oy0, oy1 = max(0, int(s * y0 + ty) - 2), min(H, int(np.ceil(s * y1 + ty)) + 2)
-            ox0, ox1 = max(0, int(s * x0 + tx) - 2), min(W, int(np.ceil(s * x1 + tx)) + 2)
+            sp = job.get("split")
+            mv = moving_mask(people, a.shape, (y0, x0), sp) if sp else None
+            layers = [(fg, a, 0.0, 0.0)] if mv is None else [
+                (fg * (1 - mv)[..., None], a * (1 - mv), 0.0, 0.0), (fg * mv[..., None], a * mv, sp["dx"], sp["dy"])]
+            dxs, dys = [ly[2] for ly in layers], [ly[3] for ly in layers]
+            oy0 = max(0, int(s * y0 + ty + min(dys)) - 2)
+            oy1 = min(H, int(np.ceil(s * y1 + ty + max(dys))) + 2)
+            ox0 = max(0, int(s * x0 + tx + min(dxs)) - 2)
+            ox1 = min(W, int(np.ceil(s * x1 + tx + max(dxs))) + 2)
             if oy0 < oy1 and ox0 < ox1:
                 out = (slice(oy0, oy1), slice(ox0, ox1))
-                kx, ky = mx[out] - np.float32(x0), my[out] - np.float32(y0)
-                prem = cv2.remap(fg, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
-                a2 = np.clip(cv2.remap(a, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT), 0, 1)[..., None]
+                prem, a2 = 0.0, 0.0
+                for lf, la, dx, dy in layers:
+                    kx, ky = mx[out] - np.float32(x0 + dx / s), my[out] - np.float32(y0 + dy / s)
+                    prem = prem + cv2.remap(lf, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
+                    a2 = a2 + cv2.remap(la, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
+                a2 = np.clip(a2, 0, 1)[..., None]
                 c = prem + comp[out].astype(np.float32) * (1 - a2)
                 tb = table[out]
+                if job["green"]:                                     # hands over the lip stay in front of it
+                    tb = tb * np.clip((my[out] - (H - 1 - 2 * BOTTOM_CUT_PX)) / BOTTOM_CUT_PX, 0, 1)[..., None]
                 comp[out] = np.clip(c * (1 - tb) + out_set[out] * tb, 0, 255).astype(np.uint8)
             if t == job["still"]:
                 a_full = np.zeros((H, W), np.float32)
@@ -477,6 +500,26 @@ def render_chunk(job):
     return areas
 
 
+def moving_mask(people, shape, origin, split):
+    """0..1 over a crop at `origin` (row, col): the anchor that spread_pairs moves on their own. Their side of the
+    split column, plus their arms and hands from body pose wherever they reach (a gesture across the gap), minus the
+    other anchor's arms reaching onto their side."""
+    h, w = shape
+    ox = origin[1]
+    cols = np.arange(ox, ox + w, dtype=np.float32)
+    side = np.clip((cols - split["x"]) / (2 * SPLIT_FEATHER) + 0.5, 0, 1)
+    side = np.broadcast_to((side if split["side"] == "right" else 1 - side)[None, :], (h, w))
+    mine, others = [], []
+    for p in people:
+        sh = [p[k][0] for k in ("ls", "rs") if k in p and p[k][2] >= POSE_MIN]
+        arm = any(all(k in p and p[k][2] >= POSE_MIN for k in (s + "e", s + "w")) for s in "lr")
+        if sh and arm:                                   # arm_mask keeps a whole band for a person with no forearm
+            (mine if (np.mean(sh) > split["x"]) == (split["side"] == "right") else others).append(p)
+    m = arm_mask(mine, shape, origin) if mine else 0.0
+    o = arm_mask(others, shape, origin) if others else 0.0
+    return np.clip(side * (1 - o) + m, 0, 1).astype(np.float32)
+
+
 def take_jobs(edl, show_dir, seg, entry, theme, pkg, workers, tmp):
     """The render_chunk jobs that render one take, split across `workers`."""
     path, offset = segment_source(edl, seg)
@@ -495,7 +538,7 @@ def take_jobs(edl, show_dir, seg, entry, theme, pkg, workers, tmp):
                      "count": count, "cam": cam, "keep": 2 if cam == "M" else 1, "recorded": entry["recorded_theme"],
                      "green": entry.get("green", False), "key": entry.get("key"),
                      "theme": theme, "pkg": pkg, "s": entry["s"], "tx": entry["tx"], "ty": entry["ty"],
-                     "chin": entry["chin"], "desk_lip": geometry(cam, theme)["desk_lip"],
+                     "split": entry.get("split"), "chin": entry["chin"], "desk_lip": geometry(cam, theme)["desk_lip"],
                      "desk_back": geometry(cam, theme)["desk_back"], "card": card,
                      "card_first": first, "standby": theme_file("standby", edl, pkg), "boxes": boxes, "runs": runs,
                      "still": start + n // 2, "stills": os.path.join(os.path.dirname(out), seg["id"]),
@@ -527,7 +570,7 @@ def apply_seats(entries, by_id):
         seat = by_id.get(e["id"], {}).get("seat")
         scale = float(seat.get("scale", 1.0)) if seat else None
         out.append({**e, "s": scale, "tx": float(seat.get("x", 0)), "ty": float(seat.get("y", 0)),
-                    "wanted": scale, "seated_by": "agent"} if seat else dict(e))
+                    "wanted": scale, "seated_by": "agent", "split": None} if seat else dict(e))
     return out
 
 
@@ -555,13 +598,14 @@ def adopt(entry, siblings):
     med = {k: float(np.median([t[k] for t in siblings])) for k in ("s", "tx", "ty")}
     close = entry.get("green") or (abs(entry["s"] - med["s"]) <= SHARE_SCALE
                                    and all(abs(entry[k] - med[k]) <= SHARE_PX for k in ("tx", "ty")))
-    return {**entry, **med} if close else dict(entry)
+    split = next((t["split"] for t in siblings if t.get("split")), None)
+    return {**entry, **med, "split": split} if close else dict(entry)
 
 
 def plan_entry(e, show_dir, edl, seg):
     """A take's line in plan.json, with what it was made from (stale_takes compares it before every build)."""
     keys = ("id", "recording", "cam", "recorded_theme", "s", "tx", "ty", "status", "flag", "note", "tight")
-    return {**{k: e[k] for k in keys}, "green": bool(e.get("green")), "seated_by": e.get("seated_by", "script"),
+    return {**{k: e[k] for k in keys}, "green": bool(e.get("green")), "split": e.get("split"), "seated_by": e.get("seated_by", "script"),
             "source": take_signature(show_dir, edl, seg)}
 
 
@@ -593,10 +637,11 @@ def check_inputs(show_dir, edl, takes, theme, pkg):
             raise SystemExit(f"take {seg['id']}: no card at {card_file(show_dir, seg)}; run render_graphics.mjs first")
 
 
-def seat_takes(entries, old, only):
+def seat_takes(entries, old, only, theme=""):
     """One transform per camera: takes that measured about the same share it, a nearly seated camera is left
     alone, and a take re-rendered on its own adopts the transform its camera's other takes were rendered with."""
-    seated = settle(share_transforms([e for e in entries if e["found"]]))
+    seated = spread_pairs(settle(share_transforms([e for e in entries if e["found"]])),
+                          lambda cam: geometry(cam, theme)["desk_back"])
     entries = [next((x for x in seated if x["id"] == e["id"]), e) for e in entries]
     if only:
         def siblings(e):
@@ -667,7 +712,7 @@ def main(argv):
             old = json.load(f)
     tmp = tempfile.mkdtemp(prefix="recomposite-")
     try:
-        entries = seat_takes([measure(edl, seg, theme, pkg, tmp, show_dir) for seg in takes], old, only)
+        entries = seat_takes([measure(edl, seg, theme, pkg, tmp, show_dir) for seg in takes], old, only, theme)
         entries = apply_seats(entries, {s["id"]: s for s in takes})
         if look:
             e = entries[0]
