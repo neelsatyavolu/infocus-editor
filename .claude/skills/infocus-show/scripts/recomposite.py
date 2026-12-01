@@ -344,8 +344,10 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     faces = face_centres(boxes, keep) if green and keep == 2 else None
     pair = None
     if faces:
-        left, right = body_extent(np.max(np.stack(alphas), 0) > 0.5)
-        pair = {"faces": faces, "extent": [left, right], "touch": [bool(touch["left"]), bool(touch["right"])]}
+        sil = np.max(np.stack(alphas), 0) > 0.5
+        if sil.any():
+            left, right = body_extent(sil)
+            pair = {"faces": faces, "extent": [left, right], "touch": [bool(touch["left"]), bool(touch["right"])]}
     heights = [r[3] for b in boxes if len(b) >= keep for r in sorted(b, key=lambda r: -r[2])[:keep]]
     wanted = geom["seats"]["h"] / float(np.median(heights)) if heights else None
     return {"id": seg["id"], "recording": recording_of(edl, seg)["id"], "cam": cam, "recorded_theme": recorded,
@@ -468,10 +470,12 @@ def render_chunk(job):
             if oy0 < oy1 and ox0 < ox1:
                 out = (slice(oy0, oy1), slice(ox0, ox1))
                 prem, a2 = 0.0, 0.0
-                for lf, la, dx, dy in layers:
+                for lf, la, dx, dy in layers:                        # each layer over the ones before it
                     kx, ky = mx[out] - np.float32(x0 + dx / s), my[out] - np.float32(y0 + dy / s)
-                    prem = prem + cv2.remap(lf, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
-                    a2 = a2 + cv2.remap(la, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
+                    la = np.clip(cv2.remap(la, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT), 0, 1)
+                    lf = cv2.remap(lf, kx, ky, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
+                    prem = lf + prem * (1 - la[..., None])
+                    a2 = la + a2 * (1 - la)
                 a2 = np.clip(a2, 0, 1)[..., None]
                 c = prem + comp[out].astype(np.float32) * (1 - a2)
                 tb = table[out]

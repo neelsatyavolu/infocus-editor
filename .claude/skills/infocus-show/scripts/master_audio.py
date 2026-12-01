@@ -71,21 +71,32 @@ HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
 # show the pauses came out 15 dB quieter and speech level didn't change.
 DENOISE = "highpass=f=80:p=2,afftdn=nr=20:nf=-40:tn=1"
 GATE_OVER_FLOOR = 12       # dB over the noise floor where the expander lets go
+PAUSE_GAP = 25             # dB the quietest windows must sit under the loud ones to be pauses, not quiet speech
 NOISE_WINDOW = SR // 10    # 100 ms windows; the quietest 10% of them are the noise floor
+
+
+def levels_db(x):
+    """(noise floor, speech level) in dBFS: the 10th and 90th percentiles of the 100 ms RMS levels."""
+    n = len(x) // NOISE_WINDOW
+    if not n:
+        return -120.0, -120.0
+    rms = np.sqrt((x[:n * NOISE_WINDOW].reshape(n, NOISE_WINDOW, -1) ** 2).mean((1, 2)))
+    lo, hi = np.percentile(rms, [10, 90])
+    return float(20 * np.log10(lo + 1e-9)), float(20 * np.log10(hi + 1e-9))
 
 
 def noise_floor_db(x):
     """The segment's noise floor: the 10th percentile of its 100 ms RMS levels, in dBFS."""
-    n = len(x) // NOISE_WINDOW
-    if not n:
-        return -120.0
-    rms = np.sqrt((x[:n * NOISE_WINDOW].reshape(n, NOISE_WINDOW, -1) ** 2).mean((1, 2)))
-    return float(20 * np.log10(np.percentile(rms, 10) + 1e-9))
+    return levels_db(x)[0]
 
 
 def denoise(x):
-    """The DENOISE chain plus an expander set from this segment's noise floor."""
-    threshold = 10 ** ((noise_floor_db(x) + GATE_OVER_FLOOR) / 20)
+    """The DENOISE chain, plus an expander set from this segment's noise floor when it has real pauses. A take
+    with none (talk throughout) puts its 10th percentile on quiet speech, which the expander would turn down."""
+    floor, speech = levels_db(x)
+    if speech - floor < PAUSE_GAP:
+        return filt(x, DENOISE)
+    threshold = min(1.0, 10 ** ((floor + GATE_OVER_FLOOR) / 20))
     return filt(x, f"{DENOISE},agate=threshold={threshold:.6f}:ratio=2:range=0.1:attack=5:release=250")
 
 
