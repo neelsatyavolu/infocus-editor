@@ -26,13 +26,17 @@ PROTECT = 0.9                  # deep inside Vision's matte the anchor stays onl
 SHADOW_HUE = (1.5, 2.0)        # green over the brighter of red and blue: from LO a dark pixel starts being key, by
                                # HI it's key. The arms' contact shadow on the green tablecloth (19, 39, 17) measures
                                # about 2, the cloth 2.1; skin, dark hair with spill and black clothes 1.2-1.4
-SHADOW_LEAD = 12               # ...and only where green leads by this much (near-black noise isn't a shadow)
+SHADOW_BLUR = 9                # px box the shadow's hue is read over (the sleeves' shadow fades through the noise)
+SHADOW_LEAD = 12              # ...and only where green leads by this much (near-black noise isn't a shadow)
 EDGE_R, EDGE_EPS = 3, 1e-4     # guided filter that snaps the key's edge to the picture (the camera's 4:2:0 chroma
                                # leaves a blocky, speckled edge in curly hair otherwise)
 PERSON_SHARE = 0.02            # of the frame: a non-key blob at least this big is a person
 TOP_MARGIN = 0.03              # of the height: a blob reaching higher than this is studio clutter, not a seated anchor
 NEAR_PX = 31                   # how far past Vision's matte the key may still find hair and edges
-INNER_PX = 61                  # this deep inside Vision's matte the anchor stays, even in green clothes (Vision's
+ATTACH_PX = 181              # a non-key part joined to an anchor is theirs this far past Vision's matte: Vision leaves
+                             # out a Santa hat's tail and pom-pom (12-02-2026), which the key alone sees plainly
+ROI_PAD = 96                 # px the render's work box reaches past Vision's matte on a green frame (ATTACH_PX's reach)
+INNER_PX = 61                 # this deep inside Vision's matte the anchor stays, even in green clothes (Vision's
                                # edge can run 15-20 px loose, so shallower would keep a halo of key)
 
 
@@ -52,7 +56,12 @@ def greenness(f):
 def shadow(f):
     """0..1 per pixel: how surely a pixel too dark for lead() is the key in shadow (the arms' and hands' contact
     shadow on the green tablecloth), from its hue: green well above red and blue, however dark. On the same scale
-    as green_alpha's lead over the key's own (1: key)."""
+    as green_alpha's lead over the key's own (1: key). Read per pixel (a thin shadow line) and over a SHADOW_BLUR box
+    (this dark, per-pixel noise left the sleeves' fading shadow as a ragged fringe); the surer of the two counts."""
+    return np.maximum(_shadow(f), _shadow(cv2.blur(f, (SHADOW_BLUR, SHADOW_BLUR))))
+
+
+def _shadow(f):
     f = f.astype(np.float32)
     rb = np.maximum(f[..., 0], f[..., 2])
     hue = f[..., 1] / np.maximum(rb, 1.0)
@@ -118,6 +127,16 @@ def green_camera(f):
     return None
 
 
+def attached(rel, vis):
+    """0/1: what isn't plainly key (rel under KEY_HI) and touches an anchor's solid core (Vision's matte over 0.5),
+    within ATTACH_PX of it: a hat's tail, a pom-pom, a held prop. Clutter beside the screen doesn't touch anyone."""
+    solid = (rel < KEY_HI).astype(np.uint8)
+    _, labels = cv2.connectedComponents(solid, connectivity=8)
+    ids = np.unique(labels[(vis > 0.5) & (solid > 0)])
+    reach = cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((ATTACH_PX, ATTACH_PX), np.uint8))
+    return (np.isin(labels, ids[ids > 0]) & (reach > 0)).astype(np.uint8)
+
+
 def green_alpha(frame, vis, key=None):
     """Anchor alpha (0..1) on a green-screen frame. The key decides the edge (hair, fingers, soft focus); Vision's
     matte `vis` (0..1) decides who is kept (anchors, not crew or clutter beside the screen), and deep inside it the
@@ -126,8 +145,9 @@ def green_alpha(frame, vis, key=None):
     frame's)."""
     rel = np.maximum(lead(frame) / max(1.0, key if key is not None else key_lead(frame)), shadow(frame))
     a_key = 1 - np.clip((rel - KEY_LO) / (KEY_HI - KEY_LO), 0, 1)
-    near = cv2.GaussianBlur(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8))
-                            .astype(np.float32), (15, 15), 0)
+    near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8)),
+                      attached(rel, vis))
+    near = cv2.GaussianBlur(near.astype(np.float32), (15, 15), 0)
     inner = cv2.GaussianBlur(cv2.erode((vis > 0.5).astype(np.uint8), np.ones((INNER_PX, INNER_PX), np.uint8))
                              .astype(np.float32), (9, 9), 0) * (rel < PROTECT)
     a = np.clip(np.maximum(a_key * near, inner), 0, 1).astype(np.float32)

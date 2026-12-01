@@ -156,3 +156,39 @@ def test_classify_reads_green_frames_as_their_camera_only_when_asked():
     assert analyze.classify(f, mid, green_as_camera=True) == "M"           # telling camera files apart
     assert analyze.classify(green_frame([0.2], h=270, w=480), mid, green_as_camera=True) == "R"
     assert analyze.classify(mid, mid) == "M"                                 # a baked-set frame is unchanged
+
+
+def test_a_hat_tail_vision_leaves_out_is_kept():
+    # 12-02-2026: Vision's person matte stops short of a Santa hat's tail and pom-pom; the key alone sees them.
+    f = green_frame([0.5])
+    f[180:300, 820:900] = (200, 40, 40)                         # the hat's tail, hanging off to the side
+    f[180:270, 900:1000] = (200, 40, 40)                        # ...joined to the hat on the head
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.25 * H):, 768:1152] = 1
+    vis[200:int(0.25 * H), 912:1008] = 1                        # the head, not the hat
+    a = green_screen.green_alpha(f, vis)
+    assert a[200, 840] > 0.9
+
+
+def test_clutter_beside_the_screen_is_still_dropped():
+    f = green_frame([0.5])
+    f[300:700, 100:220] = (90, 90, 90)                          # a light stand, not touching anyone
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.25 * H):, 768:1152] = 1
+    a = green_screen.green_alpha(f, vis)
+    assert a[500, 160] < 0.05
+
+
+def test_the_sleeves_fading_shadow_is_keyed_in_one_piece():
+    # Under a sleeve the shadow fades from black into the cloth through noise that crossed the hue test pixel by
+    # pixel, leaving a ragged dark fringe on the desk.
+    rng = np.random.default_rng(1)
+    f = green_frame([0.5])
+    f[900:960, 700:1200] = (25, 25, 28)                         # the sleeve
+    fade = np.clip(np.array((10, 24, 11), np.float32) + rng.normal(0, 4, (20, 500, 3)), 0, 255).astype(np.uint8)
+    f[960:980, 700:1200] = fade                                 # shadow (measured 6,21,9 to 13,20,14), at the tests edge
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.24 * H):, 650:1250] = 1
+    a = green_screen.green_alpha(f, vis)
+    assert (a[965:975, 750:1150] < 0.5).mean() > 0.95
+    assert a[930, 950] > 0.98

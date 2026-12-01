@@ -131,3 +131,33 @@ def test_clean_anchor_audio_is_left_alone(mastered):
     for seg in ("open", "throw"):
         assert levels[seg]["clipped_pct"] < 0.05
         assert levels[seg]["declipped"] is False
+
+
+def test_room_noise_is_pulled_down_in_the_pauses_and_speech_kept():
+    """12-02-2026: a mic turned up at the board carried rumble and hiss about 36 dB under speech, which the leveller
+    then lifted in every pause. Denoising must make the pauses much quieter without touching the speech level."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    rng = np.random.default_rng(3)
+    t = np.arange(4 * SR) / SR
+    noise = 0.004 * rng.normal(size=len(t)) + 0.004 * np.sin(2 * np.pi * 50 * t)
+    voice = voiced(4, 0.3) * (t < 2)                                 # speech, then two seconds of room
+    x = stereo(voice + noise)
+    y = master_audio.denoise(x)
+    assert abs(len(y) - len(x)) <= SR // 100
+
+    def db(a):
+        return 10 * np.log10(np.mean(a ** 2) + 1e-12)
+    pause = slice(int(2.6 * SR), int(3.9 * SR))
+    assert db(y[pause, 0]) <= db(x[pause, 0]) - 10
+    speech = slice(int(0.2 * SR), int(1.8 * SR))
+    assert abs(db(y[speech, 0]) - db(x[speech, 0])) < 1.5
+
+
+def test_the_expander_follows_the_segments_own_noise_floor():
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    rng = np.random.default_rng(4)
+    quiet = stereo(0.001 * rng.normal(size=SR))
+    loud = stereo(0.01 * rng.normal(size=SR))
+    assert master_audio.noise_floor_db(loud) - master_audio.noise_floor_db(quiet) == pytest.approx(20, abs=1)

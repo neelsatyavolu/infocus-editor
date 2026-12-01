@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".claude/skills/infocus-show/scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -297,3 +298,31 @@ def test_a_stray_scrap_at_the_edge_is_not_a_cut():
     a = seated(300, 980, 1100, 1650)
     a[700:900, 1915:1920] = 1                          # a neighbour's fingertip running 200 rows down the edge
     assert seat.edges_touched([a])["right"] is False
+
+
+def pair_take(tid, touch_left, faces=(450, 1390), extent=(0, 1730), tx=0.0, s=1.0):
+    return {"id": tid, "recording": "r1", "cam": "M", "green": True, "found": 6, "s": s, "tx": tx, "ty": 20.0,
+            "pair": {"faces": list(faces), "extent": list(extent), "touch": [touch_left, False]}}
+
+
+def test_a_pair_cut_off_at_one_side_is_balanced_by_moving_the_other_anchor():
+    # 12-02-2026: Sumedh's elbow ran off the left of the camera, so the pair couldn't be moved in; Neel moves out
+    # to as far from the right edge as Sumedh is from the left.
+    back = virtual_set.geometry("M", "")["desk_back"]
+    out = seat.spread_pairs([pair_take("a", True), pair_take("b", True), pair_take("c", False)], lambda cam: back)
+    sp = out[0]["split"]
+    assert sp["side"] == "right" and 450 < sp["x"] < 1390
+    assert sp["dx"] == pytest.approx(min((W - 1390) - 450, W - 1 - seat.FRAME_MARGIN - 1730), abs=1)
+    assert sp["dy"] >= 0                                             # the table's edge drops toward the side
+    assert all(t["split"] == sp for t in out)
+    assert out[0]["tx"] == 0.0                                       # the cut anchor stays where the cut hides
+
+
+def test_a_balanced_or_uncut_pair_is_left_together():
+    back = virtual_set.geometry("M", "")["desk_back"]
+    uncut = seat.spread_pairs([pair_take("a", False), pair_take("b", False)], lambda cam: back)
+    assert all("split" not in t for t in uncut)
+    even = seat.spread_pairs([pair_take("a", True, faces=(500, 1430))], lambda cam: back)
+    assert "split" not in even[0]
+    baked = seat.spread_pairs([{**pair_take("a", True), "green": False}], lambda cam: back)
+    assert "split" not in baked[0]
