@@ -13,7 +13,7 @@ The editor talks to two services:
 
 | Route | Body | `data` |
 |---|---|---|
-| `heartbeat` | `{ version: string≤40, busy: boolean, health: { ok: boolean, problems: string[] (≤20, each ≤300) }, publicKey: string (base64 X25519), backends: [{ name: "claude"\|"codex"\|"grok", connected: boolean, detail: string≤200 }], credentialAcks: [{ id, ok: boolean, error?: string≤300 }] (≤10) }` | `{ cancelJobIds: string[], targetVersion: string \| null, credentials: [{ id, backend, ciphertext }] }` |
+| `heartbeat` | `{ version: string≤40, busy: boolean, health: { ok: boolean, problems: string[] (≤20, each ≤300) }, publicKey: string (base64 X25519 + ML-KEM-768 key, ≤2048), backends: [{ name: "claude"\|"codex"\|"grok", connected: boolean, detail: string≤200 }], credentialAcks: [{ id, ok: boolean, error?: string≤300 }] (≤10) }` | `{ cancelJobIds: string[], targetVersion: string \| null, credentials: [{ id, backend, ciphertext }] }` |
 | `claim` | `{}` | `{ job: null }`, or a claim (below) |
 | `graphics` | `{}` | `{ version: <40-hex commit>, url, size, sha256: string \| null }`, or `{ version: null, reason }` (below) |
 | `intros` | `{}` | `{ version: <40-hex commit>, url, size, sha256: string \| null }`, or `{ version: null, reason }` (below) |
@@ -118,7 +118,7 @@ Every 15 minutes between jobs (and right after the daily package-zip check, `edi
 
 The editor runs on a Claude, ChatGPT/Codex or SuperGrok subscription. Someone signs in on their own computer, and the credential reaches the Mac end-to-end encrypted. The Portal only ever stores ciphertext.
 
-1. **Key:** the Mac keeps an X25519 key pair (private key in Keychain) and sends `publicKey` with every heartbeat.
+1. **Key:** the Mac keeps an X25519 key pair and an ML-KEM-768 key (private halves in Keychain: `pairing_key`, `pairing_kem_key`) and sends `publicKey` = base64(`"IFPQ" 0x02` ‖ X25519 public ‖ ML-KEM-768 public), about 1,624 characters, with every heartbeat. Editors from before v0.2.36 send the bare X25519 key (44 characters).
 2. **Pairing code:** a producer clicks **Connect AI account → Claude / Codex / Grok** in the panel. The producer route `POST /api/show-roles/edits { action: "pair", backend }` returns `{ code: "XXXX-XXXX", expiresAt, command }`.
    - The code lasts 10 minutes and can be used once. It's stored hashed and bound to the current `publicKey`.
    - `command` is the line to run on the producer's computer: `uvx --from git+<SHOW_EDITOR_REPO_URL> infocus-editor connect <backend> --code <code> --portal <APP_BASE_URL>`.
@@ -127,9 +127,9 @@ The editor runs on a Claude, ChatGPT/Codex or SuperGrok subscription. Someone si
    - **Codex:** `codex login`, in a throwaway `CODEX_HOME`.
    - **Grok:** `grok login`, in a throwaway `GROK_HOME`.
 
-   It then seals the credential to the Mac's public key (libsodium sealed box) and sends it:
+   It then seals the credential to the Mac's public key and sends it. For a hybrid key: base64(`"IFPQ" 0x02` ‖ ephemeral X25519 public ‖ ML-KEM-768 ciphertext ‖ 12-byte nonce ‖ ChaCha20-Poly1305 ciphertext, AAD = the 5-byte prefix), keyed by HKDF-SHA256(ML-KEM secret ‖ X25519 secret, info = `"infocus-editor pairing v2"` ‖ SHA-256(ephemeral public ‖ ML-KEM ciphertext ‖ Mac X25519 public ‖ Mac ML-KEM public)). A hybrid key never falls back to X25519 alone. For a bare X25519 key (an editor that hasn't updated): libsodium sealed box. The Mac opens both.
    - `GET  <portal>/api/service/show-editor/pair/<code>` returns `{ backend, publicKey, expiresAt }`. An unknown, expired or used code gets 404.
-   - `POST <portal>/api/service/show-editor/pair/<code>` with `{ ciphertext: base64 ≤ 65536 chars }` returns `{ ok: true }`.
+   - `POST <portal>/api/service/show-editor/pair/<code>` with `{ ciphertext: base64 ≤ 72000 chars }` returns `{ ok: true }`.
 
    These two routes are authorised by the code, not the editor token, and are rate-limited.
 4. **Install:** the next heartbeat response carries `credentials` (ciphertext for the current key). The Mac decrypts and installs it, then checks the sign-in works and sends `credentialAcks`. The Portal then deletes the ciphertext; any not acked within an hour is deleted anyway.

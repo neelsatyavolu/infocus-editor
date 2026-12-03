@@ -8,7 +8,11 @@ import pytest
 from editor.backends import BackendPool, BackendStatus
 from editor.connect import ConnectError, TokenMasker, capture_pty, connect, signin_claude, signin_home
 from editor.keychain import MemoryKeychain
-from editor.pairing import KEY_ITEM, Credential, Pairing, parse_credentials, seal
+import base64
+
+from nacl.public import PrivateKey, PublicKey, SealedBox
+
+from editor.pairing import KEM_ITEM, KEY_ITEM, MAGIC, Credential, Pairing, parse_credentials, seal
 from tests.helpers import make_config
 
 TOKEN = "sk-ant-oat01-" + "Ab_9-" * 20
@@ -41,6 +45,48 @@ def test_key_pair_is_created_once_and_kept_in_the_keychain(tmp_path):
     assert keychain.get(KEY_ITEM)
     again = Pairing(keychain, BackendPool([], cfg.agents), cfg.codex_home, cfg.grok_home)
     assert again.public_key == p.public_key
+
+
+def test_public_key_is_hybrid_x25519_and_ml_kem_768(tmp_path):
+    p, keychain, *_ = pairing(tmp_path)
+    raw = base64.b64decode(p.public_key)
+    assert raw.startswith(MAGIC) and len(raw) == len(MAGIC) + 32 + 1184
+    assert keychain.get(KEM_ITEM)
+
+
+def test_upgrade_keeps_the_existing_x25519_key(tmp_path):
+    cfg = make_config(tmp_path)
+    keychain = MemoryKeychain()
+    old = PrivateKey.generate()
+    keychain.set(KEY_ITEM, base64.b64encode(bytes(old)).decode())
+    p = Pairing(keychain, BackendPool([], cfg.agents), cfg.codex_home, cfg.grok_home)
+    raw = base64.b64decode(p.public_key)
+    assert raw[len(MAGIC):len(MAGIC) + 32] == bytes(old.public_key)
+
+
+def test_still_opens_a_sign_in_sealed_before_the_upgrade(tmp_path):
+    p, keychain, *_ = pairing(tmp_path)
+    x25519 = PublicKey(base64.b64decode(p.public_key)[len(MAGIC):len(MAGIC) + 32])
+    payload = {"backend": "claude", "kind": "oauth_token", "value": TOKEN}
+    legacy = base64.b64encode(SealedBox(x25519).encrypt(json.dumps(payload).encode())).decode()
+    assert p.unseal(legacy) == payload
+
+
+def test_hybrid_payload_needs_both_halves_and_is_tamper_evident(tmp_path):
+    p, keychain, cfg, _ = pairing(tmp_path)
+    payload = {"backend": "claude", "kind": "oauth_token", "value": TOKEN}
+    ct = bytearray(base64.b64decode(seal(p.public_key, payload)))
+    assert TOKEN.encode() not in ct
+    # Same X25519 key, different ML-KEM key: closed.
+    swapped = MemoryKeychain()
+    swapped.set(KEY_ITEM, keychain.get(KEY_ITEM))
+    other = Pairing(swapped, BackendPool([], cfg.agents), cfg.codex_home, cfg.grok_home)
+    with pytest.raises(Exception, match="decrypt"):
+        other.unseal(base64.b64encode(bytes(ct)).decode())
+    # A flipped bit in the ML-KEM ciphertext: closed.
+    ct[len(MAGIC) + 40] ^= 1
+    with pytest.raises(Exception, match="decrypt"):
+        p.unseal(base64.b64encode(bytes(ct)).decode())
 
 
 def test_seal_unseal_round_trip(tmp_path):
@@ -128,6 +174,35 @@ def test_connect_seals_the_sign_in_so_only_the_mac_can_read_it(tmp_path, capsys)
     assert mac.unseal(ct)["value"] == CODEX_AUTH
     out = capsys.readouterr().out
     assert "Connected Codex" in out and "rt" not in out.replace("Portal", "")
+
+
+def test_connect_seals_with_ml_kem_when_the_mac_has_a_hybrid_key(tmp_path):
+    mac, *_ = pairing(tmp_path)
+    portal = FakePortal(mac.public_key)
+    connect("codex", "abcd-1234", "https://portal.example.org/", transport=httpx.MockTransport(portal),
+            signin=lambda b, d: {"backend": "codex", "kind": "auth_json", "value": CODEX_AUTH})
+    raw = base64.b64decode(portal.posted["ciphertext"])
+    assert raw.startswith(MAGIC)
+    # The X25519 half alone (an old sealed box opener) can't read it.
+    with pytest.raises(Exception):
+        SealedBox(PrivateKey(base64.b64decode(mac._keychain.get(KEY_ITEM)))).decrypt(raw)
+
+
+def test_connect_still_seals_for_a_mac_that_has_not_updated(tmp_path):
+    old = PrivateKey.generate()
+    portal = FakePortal(base64.b64encode(bytes(old.public_key)).decode())
+    connect("codex", "abcd-1234", "https://portal.example.org/", transport=httpx.MockTransport(portal),
+            signin=lambda b, d: {"backend": "codex", "kind": "auth_json", "value": CODEX_AUTH})
+    opened = json.loads(SealedBox(old).decrypt(base64.b64decode(portal.posted["ciphertext"])))
+    assert opened["value"] == CODEX_AUTH
+
+
+def test_connect_refuses_a_malformed_hybrid_key_instead_of_falling_back(tmp_path):
+    mac, *_ = pairing(tmp_path)
+    broken = base64.b64encode(base64.b64decode(mac.public_key)[:-1]).decode()
+    with pytest.raises(ConnectError, match="key"):
+        connect("codex", "abcd-1234", "https://portal.example.org/", transport=httpx.MockTransport(FakePortal(broken)),
+                signin=lambda b, d: {"backend": "codex", "kind": "auth_json", "value": CODEX_AUTH})
 
 
 def test_connect_errors_are_plain(tmp_path):

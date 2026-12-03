@@ -1,7 +1,13 @@
-"""The Mac's side of "Connect AI account": an X25519 key pair whose public half
-goes out in every heartbeat, and installing credentials that arrive sealed to it.
+"""The Mac's side of "Connect AI account": a key pair whose public half goes out in
+every heartbeat, and installing credentials that arrive sealed to it.
 
-Payload (JSON, sealed with libsodium's sealed box by `infocus-editor connect`):
+The key is hybrid: X25519 plus ML-KEM-768, published as base64(MAGIC | X25519 | ML-KEM).
+`infocus-editor connect` seals to both (see `seal`), so a stored sign-in stays closed
+unless both are broken, including by a future quantum computer. A Mac that hasn't
+updated still publishes a bare X25519 key and gets libsodium's sealed box, which this
+side can also still open.
+
+Payload (JSON):
   {"backend": "claude", "kind": "oauth_token", "value": "sk-ant-oat01-…"}
   {"backend": "codex"|"grok", "kind": "auth_json", "value": "<auth.json contents>"}
 """
@@ -9,9 +15,16 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey, PublicKey, SealedBox
 
@@ -20,6 +33,11 @@ from editor.backends.claude import TOKEN_ITEM, TOKEN_RE
 from editor.config import BACKEND_NAMES
 
 KEY_ITEM = "pairing_key"
+KEM_ITEM = "pairing_kem_key"
+# Starts both the hybrid public key and a hybrid payload; a sealed box can't be mistaken for it.
+MAGIC = b"IFPQ\x02"
+X25519_LEN, KEM_PUBLIC_LEN, KEM_CT_LEN, NONCE_LEN = 32, 1184, 1088, 12
+INFO = b"infocus-editor pairing v2"
 MAX_AUTH_JSON = 48_000
 
 
@@ -47,9 +65,37 @@ class InstallError(Exception):
     """A plain reason that can go back to the Portal (never contains the secret)."""
 
 
+def _hybrid_key(kem_shared: bytes, dh_shared: bytes, eph: bytes, kem_ct: bytes, x_pub: bytes, kem_pub: bytes) -> bytes:
+    """HKDF-SHA256 over both secrets, bound to the ephemeral key, the KEM ciphertext and the recipient's keys."""
+    transcript = hashes.Hash(hashes.SHA256())
+    for part in (eph, kem_ct, x_pub, kem_pub):
+        transcript.update(part)
+    return HKDF(hashes.SHA256(), 32, salt=None, info=INFO + transcript.finalize()).derive(kem_shared + dh_shared)
+
+
+def _split_public(raw: bytes) -> tuple[bytes, bytes]:
+    if len(raw) != len(MAGIC) + X25519_LEN + KEM_PUBLIC_LEN or not raw.startswith(MAGIC):
+        raise ValueError("The editing Mac's key is malformed.")
+    rest = raw[len(MAGIC):]
+    return rest[:X25519_LEN], rest[X25519_LEN:]
+
+
 def seal(public_key_b64: str, payload: Mapping[str, Any]) -> str:
-    box = SealedBox(PublicKey(base64.b64decode(public_key_b64)))
-    return base64.b64encode(box.encrypt(json.dumps(dict(payload)).encode())).decode()
+    """Seals JSON to the Mac's key. A hybrid key only ever gets the hybrid form: no fallback to X25519 alone."""
+    raw = base64.b64decode(public_key_b64, validate=True)
+    plain = json.dumps(dict(payload)).encode()
+    if len(raw) == X25519_LEN and not raw.startswith(MAGIC):
+        # A Mac that hasn't updated yet; it moves to the hybrid key within minutes of updating.
+        return base64.b64encode(SealedBox(PublicKey(raw)).encrypt(plain)).decode()
+    x_pub, kem_pub = _split_public(raw)
+    kem_shared, kem_ct = MLKEM768PublicKey.from_public_bytes(kem_pub).encapsulate()
+    eph = X25519PrivateKey.generate()
+    eph_pub = eph.public_key().public_bytes_raw()
+    dh_shared = eph.exchange(X25519PublicKey.from_public_bytes(x_pub))
+    key = _hybrid_key(kem_shared, dh_shared, eph_pub, kem_ct, x_pub, kem_pub)
+    nonce = os.urandom(NONCE_LEN)
+    body = ChaCha20Poly1305(key).encrypt(nonce, plain, MAGIC)
+    return base64.b64encode(MAGIC + eph_pub + kem_ct + nonce + body).decode()
 
 
 class Pairing:
@@ -58,6 +104,7 @@ class Pairing:
         self._pool = pool
         self._homes = {"codex": codex_home, "grok": grok_home}
         self._key = self._load_or_create()
+        self._kem = self._load_or_create_kem()
 
     def _load_or_create(self) -> PrivateKey:
         stored = self._keychain.get(KEY_ITEM)
@@ -70,15 +117,43 @@ class Pairing:
         self._keychain.set(KEY_ITEM, base64.b64encode(bytes(key)).decode())
         return key
 
+    def _load_or_create_kem(self) -> MLKEM768PrivateKey:
+        stored = self._keychain.get(KEM_ITEM)
+        if stored:
+            try:
+                return MLKEM768PrivateKey.from_seed_bytes(base64.b64decode(stored))
+            except (ValueError, TypeError):
+                pass  # unreadable: make a new one (old pairing codes stop working)
+        kem = MLKEM768PrivateKey.generate()
+        self._keychain.set(KEM_ITEM, base64.b64encode(kem.private_bytes_raw()).decode())
+        return kem
+
     @property
     def public_key(self) -> str:
-        return base64.b64encode(bytes(self._key.public_key)).decode()
+        kem_pub = self._kem.public_key().public_bytes_raw()
+        return base64.b64encode(MAGIC + bytes(self._key.public_key) + kem_pub).decode()
+
+    def _open_hybrid(self, raw: bytes) -> bytes:
+        head = len(MAGIC) + X25519_LEN + KEM_CT_LEN + NONCE_LEN
+        if len(raw) <= head:
+            raise ValueError("too short")
+        eph = raw[len(MAGIC):len(MAGIC) + X25519_LEN]
+        kem_ct = raw[len(MAGIC) + X25519_LEN:len(MAGIC) + X25519_LEN + KEM_CT_LEN]
+        nonce, body = raw[head - NONCE_LEN:head], raw[head:]
+        kem_shared = self._kem.decapsulate(kem_ct)
+        x_priv = X25519PrivateKey.from_private_bytes(bytes(self._key))
+        dh_shared = x_priv.exchange(X25519PublicKey.from_public_bytes(eph))
+        x_pub = bytes(self._key.public_key)
+        key = _hybrid_key(kem_shared, dh_shared, eph, kem_ct, x_pub, self._kem.public_key().public_bytes_raw())
+        return ChaCha20Poly1305(key).decrypt(nonce, body, MAGIC)
 
     def unseal(self, ciphertext: str) -> dict[str, Any]:
         try:
-            raw = SealedBox(self._key).decrypt(base64.b64decode(ciphertext))
-            data = json.loads(raw)
-        except (CryptoError, ValueError, TypeError) as e:
+            raw = base64.b64decode(ciphertext)
+            # Sealed before this Mac had a hybrid key: libsodium's sealed box to the X25519 half.
+            plain = self._open_hybrid(raw) if raw.startswith(MAGIC) else SealedBox(self._key).decrypt(raw)
+            data = json.loads(plain)
+        except (CryptoError, InvalidTag, ValueError, TypeError) as e:
             raise InstallError("Couldn't decrypt the sign-in; it was sealed for a different Mac key.") from e
         if not isinstance(data, dict):
             raise InstallError("The sign-in payload is malformed.")

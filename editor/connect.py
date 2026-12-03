@@ -225,8 +225,13 @@ def connect(backend: str, code: str, portal: str, *, device_auth: bool = False,
         if info.get("backend") != backend:
             raise ConnectError(f"That code is for {info.get('backend')}, not {backend}.")
         payload = (signin or _default_signin)(backend, device_auth)
-        ciphertext = seal(str(info["publicKey"]), payload)
-        payload.clear()
+        try:
+            ciphertext = seal(str(info["publicKey"]), payload)
+        except ValueError as e:
+            raise ConnectError("The editing Mac's key from the Portal is malformed. Restart the editor on it, "
+                               "wait a minute, then make a new code.") from e
+        finally:
+            payload.clear()
         res = http.post(base, json={"ciphertext": ciphertext})
         if res.status_code == 404:
             raise ConnectError("The code expired while you were signing in. Make a new one and try again.")
