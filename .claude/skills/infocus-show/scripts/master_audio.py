@@ -31,8 +31,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import expand, fps_value, load_edl, probe, segment_audio  # noqa: E402
 
 SR = 48000
+# The compressor only takes the peaks: dynaudnorm leaves speech about -17 dBFS RMS, so a -14 dB threshold at 2:1 with
+# a 20 ms attack evens out the mics' crest factors and lets words keep their rise and fall. (12-04-2026: 3:1 at
+# -24 dB with a 5 ms attack squeezed every word to one level, 9 dB of range down to 3, and the show sounded unnatural.)
 LEVEL = ("dynaudnorm=f=200:g=11:p=0.5:m=10:s=0,"           # ~2 s smoothing: follows speakers, not syllables
-         "acompressor=threshold=-24dB:ratio=3:attack=5:release=150:knee=6")   # evens out the mics' crest factors
+         "acompressor=threshold=-14dB:ratio=2:attack=20:release=250:knee=6")
 
 
 def limiter(peak_dbfs):
@@ -66,11 +69,17 @@ HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
 
 
 # Room noise (12-02-2026: HVAC rumble under 200 Hz plus hiss, about -53 dB under speech at -17 dB) that LEVEL then
-# lifts in every pause. A high-pass takes the rumble, afftdn the steady hiss, and a soft expander pulls the pauses down
-# (2:1, at most 20 dB) from GATE_OVER_FLOOR above the segment's own noise floor, so a quiet mic is never gated. On that
-# show the pauses came out 15 dB quieter and speech level didn't change.
-DENOISE = "highpass=f=80:p=2,afftdn=nr=20:nf=-40:tn=1"
+# lifts in every pause. A high-pass takes the rumble, afftdn the steady hiss (its noise floor set from the segment's
+# own), and a soft expander pulls the pauses down (1.5:1, at most 9 dB) from GATE_OVER_FLOOR above that floor, so a
+# quiet mic is never gated. Kept light on purpose (12-04-2026): 20 dB of afftdn with noise tracking warbled and dulled
+# the consonants, and pauses pulled down 20 dB sounded like the mic cutting out.
+HIGHPASS = "highpass=f=80:p=2"
+NOISE_REDUCTION_DB = 12
 GATE_OVER_FLOOR = 12       # dB over the noise floor where the expander lets go
+GATE_RANGE = 0.35          # the expander pulls pauses down at most this far (about -9 dB)
+# afftdn's output trails its input by 25 ms at 48 kHz (its FFT window). Uncorrected, every anchor segment's sound came
+# out late (12-04-2026, caught by the render check). Pad the end by that much and drop it from the start.
+AFFTDN_DELAY = 1200        # samples
 PAUSE_GAP = 25             # dB the quietest windows must sit under the loud ones to be pauses, not quiet speech
 NOISE_WINDOW = SR // 10    # 100 ms windows; the quietest 10% of them are the noise floor
 
@@ -91,13 +100,18 @@ def noise_floor_db(x):
 
 
 def denoise(x):
-    """The DENOISE chain, plus an expander set from this segment's noise floor when it has real pauses. A take
-    with none (talk throughout) puts its 10th percentile on quiet speech, which the expander would turn down."""
+    """High-pass, then, when the segment has real pauses, afftdn and an expander set from its noise floor. A take
+    with none (talk throughout) puts its 10th percentile on quiet speech, which both would turn down: high-pass only.
+    Comes out exactly as long as `x` and in sync with it."""
     floor, speech = levels_db(x)
-    if speech - floor < PAUSE_GAP:
-        return filt(x, DENOISE)
+    if speech - floor < PAUSE_GAP:          # no pauses: the floor is quiet speech, and talk hides the hiss anyway
+        return fit(filt(x, HIGHPASS), len(x))
+    nf = float(np.clip(floor, -80, -20))
     threshold = min(1.0, 10 ** ((floor + GATE_OVER_FLOOR) / 20))
-    return filt(x, f"{DENOISE},agate=threshold={threshold:.6f}:ratio=2:range=0.1:attack=5:release=250")
+    chain = (f"{HIGHPASS},apad=pad_len={AFFTDN_DELAY},afftdn=nr={NOISE_REDUCTION_DB}:nf={nf:.1f},"
+             f"atrim=start_sample={AFFTDN_DELAY},asetpts=PTS-STARTPTS,"
+             f"agate=threshold={threshold:.6f}:ratio=1.5:range={GATE_RANGE}:attack=10:release=300")
+    return fit(filt(x, chain), len(x))
 
 
 def clipped_pct(x):

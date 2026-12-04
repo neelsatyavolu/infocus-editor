@@ -241,6 +241,25 @@ def test_the_agents_seat_replaces_the_scripts_guess():
     assert entries[0]["tx"] == 295.0                             # inputs untouched
 
 
+def two_shot(split=None):
+    return {"id": "m", "recording": "r1", "cam": "M", "green": True, "s": 1.0, "tx": -48.0, "ty": 10.0, "found": 6,
+            "pair": {"faces": [563, 1343], "extent": [273, 1788], "touch": [False, False]}, "split": split}
+
+
+def test_an_agent_seat_without_a_move_keeps_the_scripts_move():
+    auto = {"x": 953.0, "side": "right", "dx": -150.0, "dy": 1.5}
+    out = recomposite.apply_seats([two_shot(auto)], {"m": {"id": "m", "seat": {"scale": 1.0, "x": -40, "y": 0}}})
+    assert out[0]["split"] == auto and out[0]["tx"] == -40.0
+
+
+def test_an_agent_move_follows_the_tables_curved_back_edge():
+    back = [[0, 900], [960, 800], [1919, 900]]                       # drops toward both sides
+    seat = {"scale": 1.0, "x": 0, "y": 0, "move": {"side": "right", "x": 100}}
+    sp = recomposite.apply_seats([two_shot()], {"m": {"id": "m", "seat": seat}}, lambda cam: back)[0]["split"]
+    assert (sp["side"], sp["dx"]) == ("right", 100.0) and sp["x"] == pytest.approx(953)
+    assert sp["dy"] == pytest.approx(100 * 100 / 959, abs=1)          # the edge falls 100 px over 959
+
+
 def test_an_agent_seat_is_judged_by_its_own_scale():
     e = recomposite.apply_seats([{"id": "l", "s": 1.4, "tx": 0.0, "ty": 0.0, "wanted": 1.4}],
                                 {"l": {"id": "l", "seat": {"scale": 1.0, "x": 0, "y": 0}}})[0]
