@@ -80,6 +80,17 @@ def body_extent(sil):
     return float(xs.min()), float(xs.max())
 
 
+def pair_middle(band, face_x):
+    """The column halfway between the anchors' own middles in `band`: each column of the big parts belongs to the
+    nearest face, and each anchor's middle is halfway across their columns. None when an anchor has none."""
+    cols = np.nonzero(big_parts(band).any(0))[0]
+    owner = np.argmin(np.abs(cols[:, None] - np.asarray(face_x)[None, :]), 1)
+    runs = [cols[owner == i] for i in range(len(face_x))]
+    if any(not len(r) for r in runs):
+        return None
+    return float(np.mean([(r.min() + r.max()) / 2 for r in runs]))
+
+
 def desk_line(sil, cols, tol=5.0):
     """Where the real desk hides the anchor, as (columns, row on that line per column): the straight line (it can
     slant in a side camera) that most of the anchor's column bottoms sit on. Forearms on the desk end below it and a
@@ -172,14 +183,15 @@ def fit(geom, boxes, touch, alphas, rest=None):
     back, lip = geom["desk_back"], geom["desk_lip"]
 
     # Two anchors (M) are centred as a pair in the frame by their shoulders (a band just under their chins, which
-    # gestures and elbows don't reach), not their faces: one leaning, or broader shoulders, leaves the pair visibly
-    # off centre. One anchor sits on their seat.
+    # gestures and elbows don't reach), not their faces, which a lean moves. Each anchor's own middle counts once:
+    # centring the pair's outer edges (12-04-2026) left a broad jacket pushing the gap between them off centre.
+    # One anchor sits on their seat.
     chin = float(np.median(arr[:, :, 1] + arr[:, :, 3]))
     band = sil[int(chin + 0.4 * fh):int(chin + 1.0 * fh)] if n >= 2 else None
-    pair = body_extent(band) if band is not None and band.any() else None
+    pair = pair_middle(band, cx) if band is not None and band.any() else None
 
     def place(s):
-        tx = float(W / 2 - s * (pair[0] + pair[1]) / 2 if pair else np.mean(seat["x"]) - s * np.mean(cx))
+        tx = float(W / 2 - s * pair if pair is not None else np.mean(seat["x"]) - s * np.mean(cx))
         # The camera cut the anchor off at a side of the frame: that side must stay outside it, or the cut shows.
         if touch["left"]:
             tx = min(tx, 0.0)
@@ -233,7 +245,9 @@ def spread_pairs(takes, back_of):
     """A green-screen two-shot whose camera cut one anchor off at a side (12-02-2026: Sumedh's elbow ran off the
     left edge 43% of the show) can't be centred: moving them in would show the cut. Instead the other anchor moves
     out on their own, to as far from their edge as the cut anchor is from theirs, so the pair sits balanced on the
-    set. Down too, by how much the table's back edge drops under them, so their body doesn't float. Takes carry
+    set. An uncut pair where one anchor is broader gets the same: that anchor moves in until both sides of the frame
+    have the same space (even_sides). Down too, by how much the table's back edge drops under them, so their body
+    doesn't float. Takes carry
     "pair": {"faces": [x, x], "extent": [left, right], "touch": [left, right]} in recording pixels; `back_of(cam)`
     is that camera's table back edge. Run it after share_transforms and settle. Returns new dicts, with "split":
     {"x": recording column between the anchors, "side": the side that moves, "dx", "dy"} where it applies."""
@@ -246,31 +260,56 @@ def spread_pairs(takes, back_of):
         pairs = [out[i]["pair"] for i in members]
         lefts, rights = sum(p["touch"][0] for p in pairs), sum(p["touch"][1] for p in pairs)
         if lefts == rights:
+            if lefts:
+                continue
+            move = even_sides(out, members)
+        else:
+            move = cut_side(out, members, lefts > rights)
+        if move is None:
             continue
-        cut_left = lefts > rights                                    # the side the camera cut off most
-        ds, rooms = [], []
-        for i in members:
-            t, p = out[i], out[i]["pair"]
-            f0, f1 = (t["s"] * c + t["tx"] for c in p["faces"])
-            l, r = (t["s"] * e + t["tx"] for e in p["extent"])
-            ds.append((W - f1) - f0)
-            if not p["touch"][1 if cut_left else 0]:                 # already cut on the moving side: no limit
-                rooms.append(W - 1 - FRAME_MARGIN - r if cut_left else l - FRAME_MARGIN)
-        rooms = rooms or [SPREAD_MAX]
-        d = float(np.median(ds))
-        room = float(np.median(rooms))      # a gesture in one take may then reach past the edge: out of shot, no cut
-        d = min(d, room, SPREAD_MAX) if cut_left else max(d, -room, -SPREAD_MAX)
-        if (d if cut_left else -d) < SPREAD_MIN:
-            continue
+        right, d = move                                              # right: the right-hand anchor moves
         t0 = out[members[0]]
         split = float(np.median([np.mean(p["faces"]) for p in pairs]))
-        edge = float(np.median([p["extent"][1 if cut_left else 0] for p in pairs]))
+        edge = float(np.median([p["extent"][1 if right else 0] for p in pairs]))
         xs = t0["s"] * np.linspace(*sorted((split, edge)), 32) + t0["tx"]
         back = back_of(t0["cam"])
         dy = float(np.max(edge_y(back, xs + d) - edge_y(back, xs)))
         for i in members:
-            out[i]["split"] = {"x": split, "side": "right" if cut_left else "left", "dx": d, "dy": dy}
+            out[i]["split"] = {"x": split, "side": "right" if right else "left", "dx": d, "dy": dy}
     return out
+
+
+def cut_side(takes, members, cut_left):
+    """(moves the right anchor, dx) for a pair the camera cut off at one side, or None if it's balanced already."""
+    ds, rooms = [], []
+    for i in members:
+        t, p = takes[i], takes[i]["pair"]
+        f0, f1 = (t["s"] * c + t["tx"] for c in p["faces"])
+        l, r = (t["s"] * e + t["tx"] for e in p["extent"])
+        ds.append((W - f1) - f0)
+        if not p["touch"][1 if cut_left else 0]:                     # already cut on the moving side: no limit
+            rooms.append(W - 1 - FRAME_MARGIN - r if cut_left else l - FRAME_MARGIN)
+    rooms = rooms or [SPREAD_MAX]
+    d = float(np.median(ds))
+    room = float(np.median(rooms))          # a gesture in one take may then reach past the edge: out of shot, no cut
+    d = min(d, room, SPREAD_MAX) if cut_left else max(d, -room, -SPREAD_MAX)
+    return None if (d if cut_left else -d) < SPREAD_MIN else (cut_left, d)
+
+
+def even_sides(takes, members):
+    """(moves the right anchor, dx) for an uncut pair where one anchor is broader (12-04-2026: a jacket's elbow sat
+    131 px from the right edge, the other anchor 273 px from the left): that anchor moves in on their own until both
+    sides of the frame have the same space. None when they're within SPREAD_MIN already."""
+    diffs = []
+    for i in members:
+        t, p = takes[i], takes[i]["pair"]
+        l, r = (t["s"] * e + t["tx"] for e in p["extent"])
+        diffs.append(l - (W - 1 - r))                                # > 0: less space on the right
+    diff = float(np.median(diffs))
+    if abs(diff) < SPREAD_MIN:
+        return None
+    d = float(np.clip(diff, -SPREAD_MAX, SPREAD_MAX))
+    return (True, -d) if diff > 0 else (False, -d)
 
 
 def settle(takes):

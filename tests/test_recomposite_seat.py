@@ -50,14 +50,16 @@ def test_tight_two_shot_never_shows_its_bottom_cut():
     assert (s * (H - 1) + ty >= lip + seat.LIP_PANEL - 0.5).all()
 
 
-def test_two_anchors_are_centred_as_a_pair_by_their_bodies():
+def test_two_anchors_are_centred_as_a_pair_by_each_ones_body():
     geom = virtual_set.geometry("M", "")
-    # The right-hand anchor is broader, so their faces' midpoint is left of their bodies' midpoint.
+    # 12-04-2026: the right-hand anchor is broader (a jacket). Centring the pair's outer edges put both edges the same
+    # distance from the frame but the gap between them well left of centre. Each anchor's own middle counts once.
     a = np.maximum(seated(350, 900, 300, 700), seated(350, 900, 1150, 1750))
     a[700:900, 1750:1850] = 1                         # an elbow out wide, below the shoulders: doesn't count
     boxes = [[[450, 130, 100, 215], [1300, 130, 100, 215]]]
     s, tx, ty, note = seat.fit(geom, boxes, NO_TOUCH, [a])
-    assert abs(s * (300 + 1749) / 2 + tx - W / 2) <= 1, note
+    middles = ((300 + 699) / 2, (1150 + 1749) / 2)
+    assert abs(s * sum(middles) / 2 + tx - W / 2) <= 1, note
 
 
 def test_well_seated_shot_is_left_alone():
@@ -318,9 +320,24 @@ def test_a_pair_cut_off_at_one_side_is_balanced_by_moving_the_other_anchor():
     assert out[0]["tx"] == 0.0                                       # the cut anchor stays where the cut hides
 
 
+def test_an_uncut_pair_with_a_broader_anchor_has_them_moved_in_to_even_sides():
+    # 12-04-2026: centred, Bill's elbow (a broad jacket) sat 131 px from the right edge and Samanvika 273 px from the
+    # left. The producers wanted the same space at both sides, so Bill moves in on his own.
+    back = virtual_set.geometry("M", "")["desk_back"]
+    takes = [pair_take(t, False, faces=(563, 1343), extent=(273, 1788)) for t in "ab"]
+    out = seat.spread_pairs(takes, lambda cam: back)
+    sp = out[0]["split"]
+    assert sp["side"] == "right" and 563 < sp["x"] < 1343
+    assert sp["dx"] == pytest.approx(-(273 - (W - 1 - 1788)), abs=1)
+    assert all(t["split"] == sp for t in out)
+    mirrored = seat.spread_pairs([pair_take("a", False, faces=(577, 1357), extent=(131, 1646))], lambda cam: back)
+    assert mirrored[0]["split"]["side"] == "left" and mirrored[0]["split"]["dx"] == pytest.approx(142, abs=1)
+
+
 def test_a_balanced_or_uncut_pair_is_left_together():
     back = virtual_set.geometry("M", "")["desk_back"]
-    uncut = seat.spread_pairs([pair_take("a", False), pair_take("b", False)], lambda cam: back)
+    uncut = seat.spread_pairs([pair_take("a", False, extent=(190, 1730)), pair_take("b", False, extent=(190, 1730))],
+                              lambda cam: back)
     assert all("split" not in t for t in uncut)
     even = seat.spread_pairs([pair_take("a", True, faces=(500, 1430))], lambda cam: back)
     assert "split" not in even[0]

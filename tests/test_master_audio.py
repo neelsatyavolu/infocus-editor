@@ -184,3 +184,41 @@ def test_a_loud_segment_never_asks_for_an_out_of_range_gate():
     t = np.arange(SR) / SR
     y = master_audio.denoise(stereo(0.5 * np.sin(2 * np.pi * 1000 * t)))
     assert len(y) > 0.99 * SR
+
+
+def lag_ms(x, y):
+    """How far y trails x, in ms (cross-correlation over +-50 ms)."""
+    a, b = x[:, 0], y[:, 0]
+    n = min(len(a), len(b)) - 4800
+    lags = range(-2400, 2401)
+    return max(lags, key=lambda k: float(a[2400:n] @ b[2400 + k:n + k])) / SR * 1000
+
+
+def test_denoising_keeps_the_voice_in_sync():
+    """12-04-2026: afftdn delays its output by 25 ms. The editing agent caught it with the render check and wrote a
+    job-only fix; the master itself must come out on time."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    rng = np.random.default_rng(5)
+    t = np.arange(4 * SR) / SR
+    x = stereo(voiced(4, 0.3) * (t < 2) + 0.003 * rng.normal(size=len(t)))
+    y = master_audio.denoise(x)
+    assert len(y) == len(x)
+    assert abs(lag_ms(x, y)) < 0.5
+
+
+def test_leveling_keeps_the_voices_natural_rise_and_fall():
+    """12-04-2026: a 3:1 compressor with a 5 ms attack, set 10 dB under the levelled speech, squeezed every word to
+    the same level and the show sounded unnatural. Words 8 dB apart, a second apart, must stay most of that apart."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    t = np.arange(8 * SR) / SR
+    loud = (t % 2) < 1                                              # alternate 1 s words, 8 dB apart
+    x = stereo(voiced(8, 0.2) * np.where(loud, 1.0, 10 ** (-8 / 20)))
+    y = master_audio.filt(x, master_audio.LEVEL)
+
+    def db(a):
+        return 10 * np.log10(np.mean(a ** 2) + 1e-12)
+    mid = slice(2 * SR, 6 * SR)
+    yl, yq = y[mid][loud[mid], 0], y[mid][~loud[mid], 0]
+    assert db(yl) - db(yq) >= 5.5

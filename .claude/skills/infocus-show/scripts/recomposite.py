@@ -568,13 +568,23 @@ def render_take(pool, edl, show_dir, seg, entry, theme, pkg, workers, tmp):
 
 def apply_seats(entries, by_id):
     """The editing agent's own seat for a take (edl.json "seat": {"scale", "x", "y"}) replaces the script's guess.
-    Returns new dicts."""
+    A green two-shot's seat may also move one anchor sideways on their own: "move": {"side": "left" | "right",
+    "x": px} (x larger moves them right), split halfway between the two faces. Returns new dicts."""
     out = []
     for e in entries:
         seat = by_id.get(e["id"], {}).get("seat")
-        scale = float(seat.get("scale", 1.0)) if seat else None
+        if not seat:
+            out.append(dict(e))
+            continue
+        scale = float(seat.get("scale", 1.0))
+        move, faces = seat.get("move"), (e.get("pair") or {}).get("faces")
+        split = None
+        if move and faces and e.get("green"):
+            if move.get("side") not in ("left", "right"):
+                raise SystemExit(f"take {e['id']}: seat move side must be \"left\" or \"right\"")
+            split = {"x": float(np.mean(faces)), "side": move["side"], "dx": float(move.get("x", 0)), "dy": 0.0}
         out.append({**e, "s": scale, "tx": float(seat.get("x", 0)), "ty": float(seat.get("y", 0)),
-                    "wanted": scale, "seated_by": "agent", "split": None} if seat else dict(e))
+                    "wanted": scale, "seated_by": "agent", "split": split})
     return out
 
 
