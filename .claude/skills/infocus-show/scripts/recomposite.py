@@ -36,7 +36,7 @@ from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, 
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
 from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead  # noqa: E402
-from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched,  # noqa: E402
+from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched, move_drop,  # noqa: E402
                   face_centres, fit, settle, share_transforms, spread_pairs)
 from virtual_set import SET_KEY, geometry, recorded_theme, set_image  # noqa: E402
 
@@ -566,10 +566,11 @@ def render_take(pool, edl, show_dir, seg, entry, theme, pkg, workers, tmp):
     return areas
 
 
-def apply_seats(entries, by_id):
+def apply_seats(entries, by_id, back_of=None):
     """The editing agent's own seat for a take (edl.json "seat": {"scale", "x", "y"}) replaces the script's guess.
     A green two-shot's seat may also move one anchor sideways on their own: "move": {"side": "left" | "right",
-    "x": px} (x larger moves them right), split halfway between the two faces. Returns new dicts."""
+    "x": px} (x larger moves them right), split halfway between the two faces, and down as far as the table's back
+    edge (`back_of(cam)`) drops under them. A seat without "move" keeps the script's own move. Returns new dicts."""
     out = []
     for e in entries:
         seat = by_id.get(e["id"], {}).get("seat")
@@ -577,14 +578,17 @@ def apply_seats(entries, by_id):
             out.append(dict(e))
             continue
         scale = float(seat.get("scale", 1.0))
-        move, faces = seat.get("move"), (e.get("pair") or {}).get("faces")
-        split = None
-        if move and faces and e.get("green"):
+        tx, ty = float(seat.get("x", 0)), float(seat.get("y", 0))
+        move, pair = seat.get("move"), e.get("pair") or {}
+        split = e.get("split")
+        if move and pair.get("faces") and e.get("green"):
             if move.get("side") not in ("left", "right"):
                 raise SystemExit(f"take {e['id']}: seat move side must be \"left\" or \"right\"")
-            split = {"x": float(np.mean(faces)), "side": move["side"], "dx": float(move.get("x", 0)), "dy": 0.0}
-        out.append({**e, "s": scale, "tx": float(seat.get("x", 0)), "ty": float(seat.get("y", 0)),
-                    "wanted": scale, "seated_by": "agent", "split": split})
+            x, dx = float(np.mean(pair["faces"])), float(move.get("x", 0))
+            edge = pair["extent"][1 if move["side"] == "right" else 0]
+            dy = move_drop(scale, tx, x, edge, dx, back_of(e["cam"])) if back_of else 0.0
+            split = {"x": x, "side": move["side"], "dx": dx, "dy": dy}
+        out.append({**e, "s": scale, "tx": tx, "ty": ty, "wanted": scale, "seated_by": "agent", "split": split})
     return out
 
 
@@ -727,7 +731,7 @@ def main(argv):
     tmp = tempfile.mkdtemp(prefix="recomposite-")
     try:
         entries = seat_takes([measure(edl, seg, theme, pkg, tmp, show_dir) for seg in takes], old, only, theme)
-        entries = apply_seats(entries, {s["id"]: s for s in takes})
+        entries = apply_seats(entries, {s["id"]: s for s in takes}, lambda cam: geometry(cam, theme)["desk_back"])
         if look:
             e = entries[0]
             after, guide = preview(edl, show_dir, takes[0], e, theme, pkg, tmp)

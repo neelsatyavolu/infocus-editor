@@ -100,16 +100,17 @@ def noise_floor_db(x):
 
 
 def denoise(x):
-    """High-pass and afftdn set from this segment's noise floor, plus an expander when it has real pauses. A take
-    with none (talk throughout) puts its 10th percentile on quiet speech, which the expander would turn down.
+    """High-pass, then, when the segment has real pauses, afftdn and an expander set from its noise floor. A take
+    with none (talk throughout) puts its 10th percentile on quiet speech, which both would turn down: high-pass only.
     Comes out exactly as long as `x` and in sync with it."""
     floor, speech = levels_db(x)
+    if speech - floor < PAUSE_GAP:          # no pauses: the floor is quiet speech, and talk hides the hiss anyway
+        return fit(filt(x, HIGHPASS), len(x))
     nf = float(np.clip(floor, -80, -20))
+    threshold = min(1.0, 10 ** ((floor + GATE_OVER_FLOOR) / 20))
     chain = (f"{HIGHPASS},apad=pad_len={AFFTDN_DELAY},afftdn=nr={NOISE_REDUCTION_DB}:nf={nf:.1f},"
-             f"atrim=start_sample={AFFTDN_DELAY},asetpts=PTS-STARTPTS")
-    if speech - floor >= PAUSE_GAP:
-        threshold = min(1.0, 10 ** ((floor + GATE_OVER_FLOOR) / 20))
-        chain += f",agate=threshold={threshold:.6f}:ratio=1.5:range={GATE_RANGE}:attack=10:release=300"
+             f"atrim=start_sample={AFFTDN_DELAY},asetpts=PTS-STARTPTS,"
+             f"agate=threshold={threshold:.6f}:ratio=1.5:range={GATE_RANGE}:attack=10:release=300")
     return fit(filt(x, chain), len(x))
 
 

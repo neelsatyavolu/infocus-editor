@@ -271,12 +271,18 @@ def spread_pairs(takes, back_of):
         t0 = out[members[0]]
         split = float(np.median([np.mean(p["faces"]) for p in pairs]))
         edge = float(np.median([p["extent"][1 if right else 0] for p in pairs]))
-        xs = t0["s"] * np.linspace(*sorted((split, edge)), 32) + t0["tx"]
-        back = back_of(t0["cam"])
-        dy = float(np.max(edge_y(back, xs + d) - edge_y(back, xs)))
+        dy = move_drop(t0["s"], t0["tx"], split, edge, d, back_of(t0["cam"]))
         for i in members:
             out[i]["split"] = {"x": split, "side": "right" if right else "left", "dx": d, "dy": dy}
     return out
+
+
+def move_drop(s, tx, split, edge, dx, back):
+    """How far (px) an anchor moved sideways by dx must also move down so their body stays on the table's back
+    edge, which curves down toward the sides: the most it drops anywhere between the split and their outer edge
+    (recording columns, seated with scale s and offset tx)."""
+    xs = s * np.linspace(*sorted((split, edge)), 32) + tx
+    return float(np.max(edge_y(back, xs + dx) - edge_y(back, xs)))
 
 
 def cut_side(takes, members, cut_left):
