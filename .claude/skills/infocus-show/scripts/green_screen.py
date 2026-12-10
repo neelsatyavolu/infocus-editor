@@ -23,11 +23,21 @@ GREEN_SHARE = 0.3              # a frame (or the background around the anchors) 
 KEY_LO, KEY_HI = 0.2, 0.8      # lead over the key's own: below LO solid anchor, above HI pure key, between soft edge
 PROTECT = 0.9                  # deep inside Vision's matte the anchor stays only where the lead is under this: the
                                # key showing between the arms and the body, or the tablecloth under them, still goes
-SHADOW_HUE = (1.5, 2.0)        # green over the brighter of red and blue: from LO a dark pixel starts being key, by
+SHADOW_HUE = (1.75, 2.0)       # green over the brighter of red and blue: from LO a dark pixel starts being key, by
                                # HI it's key. The arms' contact shadow on the green tablecloth (19, 39, 17) measures
-                               # about 2, the cloth 2.1; skin, dark hair with spill and black clothes 1.2-1.4
+                               # about 2, the cloth 2.1; skin, dark hair with spill and black clothes 1.2-1.4, and a
+                               # dark green knit (36, 72, 46) 1.57: from 1.5 its sleeve's edge frayed (12-11-2026)
 SHADOW_BLUR = 9                # px box the shadow's hue is read over (the sleeves' shadow fades through the noise)
 SHADOW_LEAD = 12              # ...and only where green leads by this much (near-black noise isn't a shadow)
+SHADOW_MAX_G = 75             # ...and only where it's dark: a lighter green yarn (38, 117, 67) has the shadow's hue
+                              # too (12-11-2026), but a shadow on the cloth never gets this bright
+SHADOW_FROM = 0.5             # ...and only below this share of the anchor's height (Vision's matte): shadows lie on
+                              # the table, and spill-lit hair at the top of the head (25, 50, 24) has their hue
+DARK_CLOTH = (0.55, 0.7)       # of the key's own green: inside Vision's matte, a pixel this dark (to LO) is cloth,
+                               # not screen, whatever its lead. The key there runs 94-163, a dark green knit 50-81,
+                               # whose lead (17-25 of the key's 58) left its edge outside CORE_PX see-through
+CORE_PX = 25                  # this far inside Vision's matte, whatever isn't nearly the key is the anchor's (green
+CLOTH_REL = 0.7               # clothes), so the key's soft ramp only shapes the outline, not the clothes inside it
 EDGE_R, EDGE_EPS = 3, 1e-4     # guided filter that snaps the key's edge to the picture (the camera's 4:2:0 chroma
                                # leaves a blocky, speckled edge in curly hair otherwise)
 PERSON_SHARE = 0.02            # of the frame: a non-key blob at least this big is a person
@@ -53,12 +63,17 @@ def greenness(f):
     return np.clip(lead(f) / GREEN_LEAD, 0, 1)
 
 
-def shadow(f):
+def shadow(f, vis=None):
     """0..1 per pixel: how surely a pixel too dark for lead() is the key in shadow (the arms' and hands' contact
     shadow on the green tablecloth), from its hue: green well above red and blue, however dark. On the same scale
     as green_alpha's lead over the key's own (1: key). Read per pixel (a thin shadow line) and over a SHADOW_BLUR box
-    (this dark, per-pixel noise left the sleeves' fading shadow as a ragged fringe); the surer of the two counts."""
-    return np.maximum(_shadow(f), _shadow(cv2.blur(f, (SHADOW_BLUR, SHADOW_BLUR))))
+    (this dark, per-pixel noise left the sleeves' fading shadow as a ragged fringe); the surer of the two counts.
+    With Vision's matte `vis`, only the rows below SHADOW_FROM of the anchor's height can be shadow."""
+    out = np.maximum(_shadow(f), _shadow(cv2.blur(f, (SHADOW_BLUR, SHADOW_BLUR))))
+    rows = np.flatnonzero((vis > 0.25).any(axis=1)) if vis is not None else []
+    if len(rows):
+        out[:int(rows[0] + SHADOW_FROM * (rows[-1] - rows[0]))] = 0
+    return out
 
 
 def _shadow(f):
@@ -66,7 +81,8 @@ def _shadow(f):
     rb = np.maximum(f[..., 0], f[..., 2])
     hue = f[..., 1] / np.maximum(rb, 1.0)
     lo, hi = SHADOW_HUE
-    return np.where(f[..., 1] - rb >= SHADOW_LEAD, np.clip((hue - lo) / (hi - lo), 0, 1), 0).astype(np.float32)
+    dark = (f[..., 1] - rb >= SHADOW_LEAD) & (f[..., 1] <= SHADOW_MAX_G)
+    return np.where(dark, np.clip((hue - lo) / (hi - lo), 0, 1), 0).astype(np.float32)
 
 
 def key_lead(f):
@@ -137,29 +153,56 @@ def attached(rel, vis):
     return (np.isin(labels, ids[ids > 0]) & (reach > 0)).astype(np.uint8)
 
 
+def dark_cloth(frame, rel):
+    """0..1 per pixel: how far darker than the key it is (1 at DARK_CLOTH's LO share of the key's green and under).
+    The key's green is read from this picture's plain key (rel over KEY_HI)."""
+    g = frame[..., 1].astype(np.float32)
+    k = g[rel > KEY_HI]
+    if k.size < 100:
+        return np.zeros_like(g)
+    lo, hi = DARK_CLOTH[0] * float(np.median(k)), DARK_CLOTH[1] * float(np.median(k))
+    return 1 - np.clip((g - lo) / (hi - lo), 0, 1)
+
+
 def green_alpha(frame, vis, key=None):
     """Anchor alpha (0..1) on a green-screen frame. The key decides the edge (hair, fingers, soft focus); Vision's
     matte `vis` (0..1) decides who is kept (anchors, not crew or clutter beside the screen), and deep inside it the
     anchor stays where the key would eat dark green clothes, but not where the picture is plainly the key (between
     the arms, the tablecloth). The edge is then snapped to the picture. `key` is the take's key_lead (else this
     frame's)."""
-    rel = np.maximum(lead(frame) / max(1.0, key if key is not None else key_lead(frame)), shadow(frame))
+    rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
+    rel = np.maximum(rel * (1 - dark_cloth(frame, rel) * (vis > 0.5)), shadow(frame, vis))
     a_key = 1 - np.clip((rel - KEY_LO) / (KEY_HI - KEY_LO), 0, 1)
     near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8)),
                       attached(rel, vis))
     near = cv2.GaussianBlur(near.astype(np.float32), (15, 15), 0)
     inner = cv2.GaussianBlur(cv2.erode((vis > 0.5).astype(np.uint8), np.ones((INNER_PX, INNER_PX), np.uint8))
                              .astype(np.float32), (9, 9), 0) * (rel < PROTECT)
-    a = np.clip(np.maximum(a_key * near, inner), 0, 1).astype(np.float32)
+    core = cv2.GaussianBlur(cv2.erode((vis > 0.5).astype(np.uint8), np.ones((CORE_PX, CORE_PX), np.uint8))
+                            .astype(np.float32), (9, 9), 0) * (rel < CLOTH_REL)
+    a = np.clip(np.maximum(a_key * near, np.maximum(inner, core)), 0, 1).astype(np.float32)
     return np.clip(guided(frame, a, r=EDGE_R, eps=EDGE_EPS), 0, 1).astype(np.float32)
+
+
+CLOTH_CHROMA = (0.32, 0.4)     # green's rise over red and blue's mean, per unit of brightness: spill on a white shirt
+CLOTH_LUMA = (30, 45)          # or skin is under 0.3, a green knit 0.43 to 0.87 (12-11-2026); and clothes are
+                               # brighter than spill-lit dark hair
 
 
 def despill(frame, a):
     """The frame with green spill pulled out of the whole anchor: green no higher than the average of red and blue
     (the brighter of them would leave a teal edge on a navy shirt). The green screen and tablecloth bounce light onto
     hands, forearms and the underside of hair, not just the edge. Skin, hair, greys and dark clothes (green at or
-    below that average) are untouched; a green shirt goes grey-ish."""
+    below that average) are untouched. Clothes that are green themselves (far greener than spill makes anything, and
+    not dark) keep their colour inside the anchor; at its soft edge they're despilled like the rest."""
     out = frame.copy()
-    g, rb = out[..., 1], ((out[..., 0].astype(np.uint16) + out[..., 2]) // 2).astype(out.dtype)
-    out[..., 1] = np.where(a > 0.01, np.minimum(g, rb), g)
+    f = frame.astype(np.float32)
+    g, rb = f[..., 1], (f[..., 0] + f[..., 2]) / 2
+    luma = f.mean(axis=2)
+    chroma = (g - rb) / np.maximum(luma, 1.0)
+    keep = (np.clip((chroma - CLOTH_CHROMA[0]) / (CLOTH_CHROMA[1] - CLOTH_CHROMA[0]), 0, 1)
+            * np.clip((luma - CLOTH_LUMA[0]) / (CLOTH_LUMA[1] - CLOTH_LUMA[0]), 0, 1))
+    keep = cv2.GaussianBlur(keep.astype(np.float32), (5, 5), 0) * (a >= 0.98)
+    pulled = np.minimum(g, np.floor(rb))
+    out[..., 1] = np.where(a > 0.01, np.round(pulled + keep * (g - pulled)), g).astype(out.dtype)
     return out

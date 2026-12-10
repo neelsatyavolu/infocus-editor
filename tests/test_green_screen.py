@@ -192,3 +192,67 @@ def test_the_sleeves_fading_shadow_is_keyed_in_one_piece():
     a = green_screen.green_alpha(f, vis)
     assert (a[965:975, 750:1150] < 0.5).mean() > 0.95
     assert a[930, 950] > 0.98
+
+
+SWEATER_DARK, SWEATER_LIGHT = (43, 79, 62), (38, 117, 67)     # 12-11-2026: Connor's green Fair Isle sweater (measured)
+
+
+def sweater_frame():
+    """An anchor in a green knit: dark green yarn with a lighter green pattern, right up to Vision's edge."""
+    f = green_frame([0.5])
+    body = f[int(0.45 * H):, 768:1152]
+    body[...] = SWEATER_DARK
+    body[::6, :] = SWEATER_LIGHT                                # the pattern's lighter rows
+    body[:, ::7] = SWEATER_LIGHT
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.24 * H):, 758:1162] = 1                           # Vision's matte, 10 px loose
+    return f, vis
+
+
+def test_a_green_sweater_is_kept_whole():
+    # 12-11-2026: the lighter green yarn matched the tablecloth-shadow hue test and the darker yarn sat on the key's
+    # soft ramp, so the sweater came out speckled and see-through over the set, worst near the shoulders.
+    f, vis = sweater_frame()
+    a = green_screen.green_alpha(f, vis)
+    inside = a[int(0.5 * H):1000, 790:1130]
+    assert inside.min() > 0.9
+    assert a[800, 760] < 0.05                                   # the key in Vision's loose edge still goes
+
+
+def test_green_tinted_hair_at_the_top_is_not_a_table_shadow():
+    # 12-11-2026: dark hair lit green by the screen (green twice red and blue, but dark) flickered in and out at the
+    # top of the head: the contact-shadow test is for the table, under the arms, never the hair.
+    f = green_frame([0.5])
+    f[int(0.22 * H):int(0.26 * H), 900:1020] = (25, 50, 24)     # spill-lit hair strands
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.21 * H):, 768:1152] = 1
+    a = green_screen.green_alpha(f, vis)
+    assert a[int(0.24 * H), 960] > 0.9
+
+
+def test_despill_leaves_green_clothes_green():
+    f = np.zeros((40, 40, 3), np.uint8)
+    f[:, :20] = SWEATER_DARK
+    f[:, 20:] = (150, 190, 140)                                 # a white shirt with green spill
+    a = np.ones((40, 40), np.float32)
+    out = green_screen.despill(f, a)
+    assert tuple(out[5, 5]) == SWEATER_DARK                     # a green sweater stays green
+    assert out[5, 30, 1] == 145                                 # spill is still pulled out
+
+
+
+def test_a_dark_green_sleeve_edge_stays_solid():
+    # 12-11-2026: the outer edge of a dark green knit sleeve (green about 1.6x red and blue, far darker than the
+    # screen) came out fuzzy over the set: the tablecloth-shadow test took it for shadow, and the key's soft ramp made
+    # its lighter strands partly see-through.
+    rng = np.random.default_rng(3)
+    f = np.clip(np.array((70, 130, 72), np.float32) + rng.normal(0, 4, (H, W, 3)), 0, 255).astype(np.uint8)
+    f[int(0.45 * H):, 768:1144] = SHIRT                         # the body
+    knit = np.zeros((H - int(0.5 * H), 32, 3), np.float32) + (36, 72, 46)
+    knit[::3] = (48, 81, 56)                                    # the knit's lighter strands
+    f[int(0.5 * H):, 1144:1176] = np.clip(knit + rng.normal(0, 3, knit.shape), 0, 255).astype(np.uint8)
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.24 * H):, 768:1180] = 1                           # Vision's matte, 4 px past the sleeve
+    a = green_screen.green_alpha(f, vis)
+    assert a[int(0.6 * H):1000, 1146:1170].min() > 0.85       # up to 6 px from its edge (was 0.46)
+    assert a[800, 1200] < 0.05                                  # the screen beside it still goes

@@ -38,7 +38,7 @@ if ! /usr/bin/pmset repeat shutdown MTWRFSU "$when" wakeorpoweron MTWRF 07:00:00
 fi
 echo "=== ARMED ==="
 pmset -g sched
-if ! pmset -g sched | grep -q 'shutdown'; then
+if ! grep -q 'shutdown' <<<"$(pmset -g sched)"; then
   echo "FAIL: test shutdown did not arm"
   restore_wake
   exit 1
@@ -48,7 +48,7 @@ launchctl bootstrap system "$PLIST"
 sleep 2
 echo "=== CLEARED ==="
 pmset -g sched
-if pmset -g sched | grep -q 'shutdown'; then
+if grep -q 'shutdown' <<<"$(pmset -g sched)"; then
   echo "FAIL: shutdown still scheduled"
   restore_wake
   exit 1
@@ -69,7 +69,7 @@ if [ "$boot1" != "$boot2" ]; then
   echo "FAIL: the Mac restarted"
   exit 1
 fi
-if pmset -g sched | grep -q 'shutdown'; then
+if grep -q 'shutdown' <<<"$(pmset -g sched)"; then
   echo "FAIL: shutdown came back"
   "$BIN" || true
   exit 1
