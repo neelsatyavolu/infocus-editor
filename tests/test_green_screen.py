@@ -256,3 +256,16 @@ def test_a_dark_green_sleeve_edge_stays_solid():
     a = green_screen.green_alpha(f, vis)
     assert a[int(0.6 * H):1000, 1146:1170].min() > 0.85       # up to 6 px from its edge (was 0.46)
     assert a[800, 1200] < 0.05                                  # the screen beside it still goes
+
+
+def test_a_dim_strip_of_screen_inside_the_matte_still_keys():
+    # A shadowed band of screen (as green-led as the key, only darker) inside Vision's loose edge is still the key:
+    # the dark-cloth rule is for pixels already off the key, never for plain key.
+    rng = np.random.default_rng(4)
+    f = np.clip(np.array((105, 163, 100), np.float32) + rng.normal(0, 3, (H, W, 3)), 0, 255).astype(np.uint8)
+    f[int(0.45 * H):, 768:1144] = SHIRT
+    f[int(0.5 * H):, 1150:1176] = (36, 94, 40)                  # dim screen beside the body
+    vis = np.zeros((H, W), np.float32)
+    vis[int(0.24 * H):, 768:1180] = 1
+    a = green_screen.green_alpha(f, vis)
+    assert a[int(0.6 * H):1000, 1156:1170].max() < 0.1

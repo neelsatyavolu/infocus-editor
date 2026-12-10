@@ -171,7 +171,7 @@ def green_alpha(frame, vis, key=None):
     the arms, the tablecloth). The edge is then snapped to the picture. `key` is the take's key_lead (else this
     frame's)."""
     rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
-    rel = np.maximum(rel * (1 - dark_cloth(frame, rel) * (vis > 0.5)), shadow(frame, vis))
+    rel = np.maximum(rel * (1 - dark_cloth(frame, rel) * ((vis > 0.5) & (rel < KEY_HI))), shadow(frame, vis))
     a_key = 1 - np.clip((rel - KEY_LO) / (KEY_HI - KEY_LO), 0, 1)
     near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8)),
                       attached(rel, vis))

@@ -82,8 +82,10 @@ RNNOISE_DELAY = 480        # samples
 
 
 def filter_path(path):
-    """A file path as an ffmpeg filter option value: its ':' and '\\' and quotes escaped."""
-    return re.sub(r"([\\:'])", r"\\\1", path)
+    """A file path as an ffmpeg filter option value inside a filtergraph: escaped once for the option (':' '\\' and
+    quotes) and again for the filtergraph (those plus ',' ';' '[' ']'), so any checkout folder works."""
+    value = re.sub(r"([\\:'])", r"\\\1", path)
+    return re.sub(r"([\\'\[\],;])", r"\\\1", value)
 
 
 def denoise(x):

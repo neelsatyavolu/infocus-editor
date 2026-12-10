@@ -250,3 +250,16 @@ def test_denoising_keeps_the_voice_bright():
         p = np.abs(np.fft.rfft(a)) ** 2
         return 10 * np.log10(p[(f >= 2000) & (f < 8000)].sum() / p[(f >= 300) & (f < 1000)].sum())
     assert abs(tilt(y[:, 0]) - tilt(x[:, 0])) < 1.5
+
+
+def test_denoising_works_from_any_checkout_folder(tmp_path, monkeypatch):
+    """The RNNoise model's path goes into the filtergraph: a folder with ',' ':' or brackets mustn't break it."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    odd = tmp_path / "editor, copy [2]:it's"
+    odd.mkdir()
+    model = odd / "model.rnnn"
+    model.write_bytes(Path(master_audio.RNNOISE_MODEL).read_bytes())
+    monkeypatch.setattr(master_audio, "RNNOISE_MODEL", str(model))
+    x = stereo(spoken(1, 0.3))
+    assert len(master_audio.denoise(x)) == len(x)
