@@ -2,7 +2,7 @@
 
 build_ffmpeg.py puts these finished WAVs on the program audio, cut to picture. Per program segment, written to <show_dir>/Audio/<id>.wav:
   - anchor segments (source): declipping when the recording has flat tops (a mic too hot at the board), then
-    room-noise reduction (rumble, hiss, and the pauses pulled down), then dynamic normalization (evens out quiet vs loud mics, even within a two-shot, without pumping room noise), a gentle 3:1 voice compressor (mics differ in crest factor: one anchor's peaks
+    room-noise reduction (a high-pass and RNNoise), then dynamic normalization (evens out quiet vs loud mics, even within a two-shot, without pumping room noise), a gentle 3:1 voice compressor (mics differ in crest factor: one anchor's peaks
     sat 8 dB over her average, the other's 14 dB, so a -6 dBFS peak alone left them 5 dB apart), a trim so every
     segment has the same integrated loudness, then a limiter at the peak ceiling so plosives/laughs never pass it
   - packages (file segments with "audio": "match"): matched to the anchors' loudness, then the same limiter
@@ -69,48 +69,29 @@ HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
 
 
 # Room noise (12-02-2026: HVAC rumble under 200 Hz plus hiss, about -53 dB under speech at -17 dB) that LEVEL then
-# lifts in every pause. A high-pass takes the rumble, afftdn the steady hiss (its noise floor set from the segment's
-# own), and a soft expander pulls the pauses down (1.5:1, at most 9 dB) from GATE_OVER_FLOOR above that floor, so a
-# quiet mic is never gated. Kept light on purpose (12-04-2026): 20 dB of afftdn with noise tracking warbled and dulled
-# the consonants, and pauses pulled down 20 dB sounded like the mic cutting out.
+# lifts in every pause. A high-pass takes the rumble under the voice, then RNNoise (ffmpeg arnndn), a small neural
+# denoiser trained to keep voice and drop recording noise, takes the rest without touching the voice's tone.
+# 12-11-2026: the afftdn + expander chain that came before it left the pauses as noisy as the raw mic (23 dB under
+# speech) and still dulled the voice; producers called it muffled. On that show this chain pulls the pauses 25 dB
+# under speech with the speech spectrum unchanged to 0.5 dB, matching Resolve's Voice Isolation.
 HIGHPASS = "highpass=f=80:p=2"
-NOISE_REDUCTION_DB = 12
-GATE_OVER_FLOOR = 12       # dB over the noise floor where the expander lets go
-GATE_RANGE = 0.35          # the expander pulls pauses down at most this far (about -9 dB)
-# afftdn's output trails its input by 25 ms at 48 kHz (its FFT window). Uncorrected, every anchor segment's sound came
-# out late (12-04-2026, caught by the render check). Pad the end by that much and drop it from the start.
-AFFTDN_DELAY = 1200        # samples
-PAUSE_GAP = 25             # dB the quietest windows must sit under the loud ones to be pauses, not quiet speech
-NOISE_WINDOW = SR // 10    # 100 ms windows; the quietest 10% of them are the noise floor
+RNNOISE_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "rnnoise-voice-recording.rnnn")
+# arnndn's output trails its input by 480 samples at 48 kHz (one 10 ms frame); afftdn's did by 25 ms and every anchor
+# segment came out late (12-04-2026). Pad the end by that much and drop it from the start.
+RNNOISE_DELAY = 480        # samples
 
 
-def levels_db(x):
-    """(noise floor, speech level) in dBFS: the 10th and 90th percentiles of the 100 ms RMS levels."""
-    n = len(x) // NOISE_WINDOW
-    if not n:
-        return -120.0, -120.0
-    rms = np.sqrt((x[:n * NOISE_WINDOW].reshape(n, NOISE_WINDOW, -1) ** 2).mean((1, 2)))
-    lo, hi = np.percentile(rms, [10, 90])
-    return float(20 * np.log10(lo + 1e-9)), float(20 * np.log10(hi + 1e-9))
-
-
-def noise_floor_db(x):
-    """The segment's noise floor: the 10th percentile of its 100 ms RMS levels, in dBFS."""
-    return levels_db(x)[0]
+def filter_path(path):
+    """A file path as an ffmpeg filter option value inside a filtergraph: escaped once for the option (':' '\\' and
+    quotes) and again for the filtergraph (those plus ',' ';' '[' ']'), so any checkout folder works."""
+    value = re.sub(r"([\\:'])", r"\\\1", path)
+    return re.sub(r"([\\'\[\],;])", r"\\\1", value)
 
 
 def denoise(x):
-    """High-pass, then, when the segment has real pauses, afftdn and an expander set from its noise floor. A take
-    with none (talk throughout) puts its 10th percentile on quiet speech, which both would turn down: high-pass only.
-    Comes out exactly as long as `x` and in sync with it."""
-    floor, speech = levels_db(x)
-    if speech - floor < PAUSE_GAP:          # no pauses: the floor is quiet speech, and talk hides the hiss anyway
-        return fit(filt(x, HIGHPASS), len(x))
-    nf = float(np.clip(floor, -80, -20))
-    threshold = min(1.0, 10 ** ((floor + GATE_OVER_FLOOR) / 20))
-    chain = (f"{HIGHPASS},apad=pad_len={AFFTDN_DELAY},afftdn=nr={NOISE_REDUCTION_DB}:nf={nf:.1f},"
-             f"atrim=start_sample={AFFTDN_DELAY},asetpts=PTS-STARTPTS,"
-             f"agate=threshold={threshold:.6f}:ratio=1.5:range={GATE_RANGE}:attack=10:release=300")
+    """High-pass, then RNNoise. Comes out exactly as long as `x` and in sync with it."""
+    chain = (f"{HIGHPASS},apad=pad_len={RNNOISE_DELAY},arnndn=m={filter_path(RNNOISE_MODEL)},"
+             f"atrim=start_sample={RNNOISE_DELAY},asetpts=PTS-STARTPTS")
     return fit(filt(x, chain), len(x))
 
 

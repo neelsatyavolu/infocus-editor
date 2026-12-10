@@ -29,6 +29,27 @@ def voiced(sec, level):
     return tone * gate * level
 
 
+_SAID = {}
+
+
+def spoken(sec, level):
+    """Real speech (macOS `say`, looped to `sec`) at about `level` peak: RNNoise keeps voices, not the synthetic
+    tones above, which it rightly treats as noise."""
+    if "x" not in _SAID:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            aiff, wav = f"{d}/s.aiff", f"{d}/s.wav"
+            subprocess.run(["say", "-o", aiff, "Good morning Paly. Today is Friday, and this is the InFocus semester "
+                            "recap. From live coverage of the midterm elections to all five days of Spirit Week."],
+                           check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-i", aiff, "-ar", str(SR), "-ac", "1", wav], check=True)
+            x, _ = sf.read(wav, dtype="float64")
+        _SAID["x"] = x / np.abs(x).max()
+    x = _SAID["x"]
+    n = int(sec * SR)
+    return np.tile(x, n // len(x) + 1)[:n] * level
+
+
 def stereo(x):
     return np.stack([x, x], 1).astype(np.float32)
 
@@ -44,7 +65,7 @@ def mastered(tmp_path_factory):
     d = tmp_path_factory.mktemp("show")
     rng = np.random.default_rng(7)
     hot = np.clip(voiced(4, 1.6), -1, 1)                                            # mic gain far too hot: flat tops
-    src = np.concatenate([speech_like(10, 0.5, rng), speech_like(6, 0.05, rng), hot])  # open, a quiet throw, a hot one
+    src = np.concatenate([spoken(10, 0.5), spoken(6, 0.05), hot])                  # open, a quiet throw, a hot one
     sf.write(d / "source.wav", stereo(src), SR)
     sf.write(d / "pkg.wav", stereo(speech_like(8, 0.3, rng)), SR)
     t = np.arange(int(4 * SR)) / SR
@@ -141,7 +162,7 @@ def test_room_noise_is_pulled_down_in_the_pauses_and_speech_kept():
     rng = np.random.default_rng(3)
     t = np.arange(4 * SR) / SR
     noise = 0.004 * rng.normal(size=len(t)) + 0.004 * np.sin(2 * np.pi * 50 * t)
-    voice = voiced(4, 0.3) * (t < 2)                                 # speech, then two seconds of room
+    voice = spoken(4, 0.3) * (t < 2)                                 # speech, then two seconds of room
     x = stereo(voice + noise)
     y = master_audio.denoise(x)
     assert abs(len(y) - len(x)) <= SR // 100
@@ -154,22 +175,12 @@ def test_room_noise_is_pulled_down_in_the_pauses_and_speech_kept():
     assert abs(db(y[speech, 0]) - db(x[speech, 0])) < 1.5
 
 
-def test_the_expander_follows_the_segments_own_noise_floor():
-    sys.path.insert(0, str(SCRIPT.parent))
-    import master_audio
-    rng = np.random.default_rng(4)
-    quiet = stereo(0.001 * rng.normal(size=SR))
-    loud = stereo(0.01 * rng.normal(size=SR))
-    assert master_audio.noise_floor_db(loud) - master_audio.noise_floor_db(quiet) == pytest.approx(20, abs=1)
-
-
 def test_a_take_with_no_pauses_keeps_its_quiet_speech():
-    # Talk throughout, the second half 20 dB louder: the 10th percentile lands on the quiet half, which an expander
-    # set from it would turn down. No pauses, no expander.
+    # Talk throughout, the second half 20 dB louder: denoising must not mistake the quiet half for noise.
     sys.path.insert(0, str(SCRIPT.parent))
     import master_audio
     t = np.arange(6 * SR) / SR
-    x = stereo(voiced(6, 0.03) * np.where(t < 3, 1.0, 10.0))
+    x = stereo(spoken(6, 0.03) * np.where(t < 3, 1.0, 10.0))
     y = master_audio.denoise(x)
 
     def db(a):
@@ -195,13 +206,13 @@ def lag_ms(x, y):
 
 
 def test_denoising_keeps_the_voice_in_sync():
-    """12-04-2026: afftdn delays its output by 25 ms. The editing agent caught it with the render check and wrote a
-    job-only fix; the master itself must come out on time."""
+    """12-04-2026: afftdn delayed its output by 25 ms (arnndn now by 10 ms). The editing agent caught it with the
+    render check and wrote a job-only fix; the master itself must come out on time."""
     sys.path.insert(0, str(SCRIPT.parent))
     import master_audio
     rng = np.random.default_rng(5)
     t = np.arange(4 * SR) / SR
-    x = stereo(voiced(4, 0.3) * (t < 2) + 0.003 * rng.normal(size=len(t)))
+    x = stereo(spoken(4, 0.3) * (t < 2) + 0.003 * rng.normal(size=len(t)))
     y = master_audio.denoise(x)
     assert len(y) == len(x)
     assert abs(lag_ms(x, y)) < 0.5
@@ -222,3 +233,33 @@ def test_leveling_keeps_the_voices_natural_rise_and_fall():
     mid = slice(2 * SR, 6 * SR)
     yl, yq = y[mid][loud[mid], 0], y[mid][~loud[mid], 0]
     assert db(yl) - db(yq) >= 5.5
+
+
+def test_denoising_keeps_the_voice_bright():
+    """12-11-2026: producers heard the anchors as muffled. Denoising must leave the voice's tone alone: its treble
+    (2-8 kHz) against its body (300 Hz-1 kHz) within 1.5 dB of the recording's."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    rng = np.random.default_rng(6)
+    t = np.arange(4 * SR) / SR
+    x = stereo(spoken(4, 0.3) + 0.002 * rng.normal(size=len(t)) + 0.004 * np.sin(2 * np.pi * 60 * t))
+    y = master_audio.denoise(x)
+
+    def tilt(a):
+        f = np.fft.rfftfreq(len(a), 1 / SR)
+        p = np.abs(np.fft.rfft(a)) ** 2
+        return 10 * np.log10(p[(f >= 2000) & (f < 8000)].sum() / p[(f >= 300) & (f < 1000)].sum())
+    assert abs(tilt(y[:, 0]) - tilt(x[:, 0])) < 1.5
+
+
+def test_denoising_works_from_any_checkout_folder(tmp_path, monkeypatch):
+    """The RNNoise model's path goes into the filtergraph: a folder with ',' ':' or brackets mustn't break it."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    odd = tmp_path / "editor, copy [2]:it's"
+    odd.mkdir()
+    model = odd / "model.rnnn"
+    model.write_bytes(Path(master_audio.RNNOISE_MODEL).read_bytes())
+    monkeypatch.setattr(master_audio, "RNNOISE_MODEL", str(model))
+    x = stereo(spoken(1, 0.3))
+    assert len(master_audio.denoise(x)) == len(x)
