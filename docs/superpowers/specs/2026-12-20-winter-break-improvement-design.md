@@ -140,6 +140,9 @@ The user left all three choices to the builder ("up to u"); these are the builde
 
 ### Linux, for speed (added 2026-12-20 at the user's request: "use Linux if possible")
 
+**Decided 2026-12-20: dropped.** There is no Linux machine with an NVIDIA GPU, and a cloud GPU would send footage
+outside. Speed work stays on the Mac (step 2 below). The rest of this section records why, for later.
+
 What Linux can and can't speed up:
 - **It can't speed up the agent.** The agent's thinking runs on OpenAI's servers whatever the editor runs on.
 - **It can speed up local compute:** analysis, green-screen mattes, seating, render and encode. That only helps if a
