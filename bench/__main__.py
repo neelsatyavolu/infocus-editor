@@ -35,6 +35,35 @@ def cmd_inventory(args: argparse.Namespace) -> None:
     print(f"{len(records)} show dates, {len(jobs)} jobs, {aired} aired → {root / 'inventory.csv'}")
 
 
+def load_records() -> list:
+    from bench.inventory import record_from_json
+    path = corpus_root() / "records.json"
+    if not path.exists():
+        sys.exit("Run `python -m bench inventory` first.")
+    return [record_from_json(d) for d in json.loads(path.read_text())]
+
+
+def cmd_collect(args: argparse.Namespace) -> None:
+    import dataclasses
+
+    from bench import collect, nas
+    if not os.environ.get("SSHPASS"):
+        sys.exit("Export SSHPASS with the NAS password first (see CLAUDE.md).")
+    records = [r for r in load_records() if (r.publication or {}).get("videoId")]
+    if args.dates:
+        records = [r for r in records if r.date in args.dates]
+    names = None
+    for rec in records:
+        if not rec.recording_paths:
+            names = names if names is not None else nas.list_names("Shows")
+            rec = dataclasses.replace(rec, recording_paths=tuple(collect.recordings_by_date(rec.date, names)))
+        print(f"{rec.date}: pulling …", flush=True)
+        collect.collect_show(rec, corpus_root())
+        meta = json.loads((corpus_root() / rec.date / "show.json").read_text())
+        note = f" (missing: {', '.join(meta['missing'])})" if meta["missing"] else ""
+        print(f"{rec.date}: done, aired from {meta['aired_source']}{note}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="bench")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -42,6 +71,9 @@ def main(argv: list[str] | None = None) -> None:
     inv.add_argument("--from", dest="start", default=SEMESTER[0])
     inv.add_argument("--to", dest="end", default=SEMESTER[1])
     inv.set_defaults(func=cmd_inventory)
+    col = sub.add_parser("collect", help="pull recordings, aired files and debug bundles from the NAS")
+    col.add_argument("--date", dest="dates", action="append", help="only this show date (repeatable)")
+    col.set_defaults(func=cmd_collect)
     args = parser.parse_args(argv)
     args.func(args)
 
