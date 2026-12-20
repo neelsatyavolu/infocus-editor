@@ -34,6 +34,7 @@ def test_source_segments_in_frames():
     assert [(t["in"], t["out"]) for t in takes] == [(1158, 6057), (6836, 8155)]
     assert {t["cam"] for t in takes} == {"M"}
     assert (key["intro_end"], key["outro_start"]) == (1158, 8155)
+    assert [t["aired_s"] for t in takes] == [pytest.approx(13.797), pytest.approx(108.0)]
 
 
 def test_kinds_origin_tolerance_and_confidence():
@@ -50,3 +51,18 @@ def test_kinds_origin_tolerance_and_confidence():
 def test_no_takes_raises():
     with pytest.raises(handkey.KeyError_, match="no take"):
         handkey.hand_key([s(0, 10, "unknown", 0, 0)], FPS, "M")
+
+
+def test_short_matches_are_not_takes():
+    spans = SPANS[:2] + [s(95.529, 96.5, "main", 21.0), s(96.5, 98.0, "unknown", 0, 0)] + SPANS[2:]
+    key = handkey.hand_key(spans, FPS, "M")
+    takes = [x for x in key["segments"] if x["kind"] == "source"]
+    assert [t["in"] for t in takes] == [1158, 6836]
+    unknown = [x for x in key["segments"] if x["kind"] == "unknown"]
+    assert unknown[0]["seconds"] == pytest.approx(98.0 - 95.529)  # the short match joins its unknown neighbour
+
+
+def test_three_second_match_is_not_a_take():
+    spans = SPANS[:2] + [s(95.529, 98.6, "main", 111.3)] + SPANS[2:]
+    takes = [x for x in handkey.hand_key(spans, FPS, "M")["segments"] if x["kind"] == "source"]
+    assert len(takes) == 2

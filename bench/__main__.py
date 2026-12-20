@@ -139,6 +139,27 @@ def hand_key_for(date: str) -> None:
     print(f"{date}: hand key, {takes} takes, min confidence {key['min_confidence']:.2f}, {unknown:.1f} s unknown")
 
 
+def cmd_split(args: argparse.Namespace) -> None:
+    from bench import split
+    facts = split.show_facts(corpus_root())
+    result = split.split(facts)
+    split.save(result, corpus_root() / "split.json", force=args.force)
+    print(json.dumps(result))
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    from bench import review
+    for date in json.loads((corpus_root() / "hand_edits.json").read_text()):
+        show = corpus_root() / date
+        if (show / "golden" / "expected.json").exists():
+            print(review.sheet(show, corpus_root() / "review" / f"{date}.jpg"))
+
+
+def cmd_summary(args: argparse.Namespace) -> None:
+    from bench import summary
+    print(summary.write(corpus_root()))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="bench")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -153,6 +174,11 @@ def main(argv: list[str] | None = None) -> None:
     fb.add_argument("--count", action="store_true")
     fb.set_defaults(func=cmd_feedback)
     sub.add_parser("keys", help="answer keys from the aired editor versions").set_defaults(func=cmd_keys)
+    sp = sub.add_parser("split", help="choose held-out and dev shows (once)")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_split)
+    sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
+    sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
     args = parser.parse_args(argv)
     args.func(args)
 
