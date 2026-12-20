@@ -26,6 +26,8 @@ dev = [
   "soundfile",
   "opencv-python",
   "jsonschema",
+  # bench/: reads the Portal database read-only
+  "psycopg[binary]",
 ]
 
 [tool.pytest.ini_options]
@@ -34,6 +36,7 @@ asyncio_mode = "auto"
 markers = [
   "golden: runs the real agent and Resolve on the editing Mac (slow, costs money)",
   "fixtures: needs the private show fixtures in ~/InFocusEditor/fixtures",
+  "portal: reads the live Portal database (needs PORTAL_DATABASE_URL)",
 ]
 addopts = "-m 'not golden'"
 
