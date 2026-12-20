@@ -78,8 +78,12 @@ def cmd_feedback(args: argparse.Namespace) -> None:
     print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
 
 
-PACKAGE = Path(os.environ.get("INFOCUS_PACKAGE")
-               or Path.home() / "Downloads/InFocus/Show Resources/InFocus 2026 Package")
+def bench_package() -> Path:
+    """INFOCUS_PACKAGE if set, else the symlinked package built from ~/Downloads/InFocus/Show Resources."""
+    from bench import package
+    if os.environ.get("INFOCUS_PACKAGE"):
+        return Path(os.environ["INFOCUS_PACKAGE"]).expanduser()
+    return package.bench_package(package.MAIN, package.EXTRA_THEMES, corpus_root() / "package")
 
 
 def cmd_keys(args: argparse.Namespace) -> None:
@@ -102,7 +106,7 @@ def cmd_keys(args: argparse.Namespace) -> None:
             print(f"{rec.date}: no single finished aired file; no key")
             continue
         bundle = keys.read_bundle(tar)
-        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, PACKAGE), aired)
+        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, bench_package()), aired)
         check = "length unchecked (a package isn't here)" if gap is None else f"length off by {gap:+.2f} s"
         if gap is not None and abs(gap) > 1.0:
             print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
