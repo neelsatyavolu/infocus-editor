@@ -30,3 +30,11 @@ def bench_package(main: Path, themes: dict[str, Path], out: Path) -> Path:
         if folder.is_dir() and not (main / "Themes" / name).exists():
             _link(folder, out / "Themes" / name)
     return out
+
+
+def default() -> Path:
+    """INFOCUS_PACKAGE if set, else the symlinked package in the corpus."""
+    from bench.paths import corpus_root
+    if os.environ.get("INFOCUS_PACKAGE"):
+        return Path(os.environ["INFOCUS_PACKAGE"]).expanduser()
+    return bench_package(MAIN, EXTRA_THEMES, corpus_root() / "package")

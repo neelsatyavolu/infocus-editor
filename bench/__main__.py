@@ -78,16 +78,8 @@ def cmd_feedback(args: argparse.Namespace) -> None:
     print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
 
 
-def bench_package() -> Path:
-    """INFOCUS_PACKAGE if set, else the symlinked package built from ~/Downloads/InFocus/Show Resources."""
-    from bench import package
-    if os.environ.get("INFOCUS_PACKAGE"):
-        return Path(os.environ["INFOCUS_PACKAGE"]).expanduser()
-    return package.bench_package(package.MAIN, package.EXTRA_THEMES, corpus_root() / "package")
-
-
 def cmd_keys(args: argparse.Namespace) -> None:
-    from bench import keys
+    from bench import keys, package
     hand = []
     for rec in load_records():
         show = corpus_root() / rec.date
@@ -106,7 +98,7 @@ def cmd_keys(args: argparse.Namespace) -> None:
             print(f"{rec.date}: no single finished aired file; no key")
             continue
         bundle = keys.read_bundle(tar)
-        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, bench_package()), aired)
+        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, package.default()), aired)
         check = "length unchecked (a package isn't here)" if gap is None else f"length off by {gap:+.2f} s"
         if gap is not None and abs(gap) > 1.0:
             print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
@@ -185,6 +177,40 @@ def cmd_claims(args: argparse.Namespace) -> None:
         print(f"{rec.date}: {how}, {len(claim['downloads'])} files")
 
 
+def pick_shows(which: str) -> list[Path]:
+    """`dev`, `held_out`, `rest` (from split.json), `all`, or comma-separated dates; only shows with a claim."""
+    root = corpus_root()
+    if which in ("dev", "held_out", "rest"):
+        dates = json.loads((root / "split.json").read_text())[which]
+    elif which == "all":
+        dates = [p.parent.parent.name for p in root.glob("*/bench/claim.json")]
+    else:
+        dates = which.split(",")
+    shows = [root / d for d in sorted(dates)]
+    missing = [s.name for s in shows if not (s / "bench" / "claim.json").exists()]
+    if missing:
+        sys.exit(f"No claim for {', '.join(missing)}; run `python -m bench claims` first.")
+    return shows
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    from bench import ledger, run
+    ledger_csv = corpus_root() / "runs" / "ledger.csv"
+    specs = run.plan(pick_shows(args.shows), args.setup.split(","), args.repeat, corpus_root() / "runs" / args.set,
+                     retry=args.retry)
+    started = ledger.count(ledger_csv)
+    print(f"{len(specs)} run(s) planned; runs started so far {started}, after this set {started + len(specs)} "
+          f"(budget {run.BUDGET}, hard stop {run.HARD_STOP})")
+    for spec in specs:
+        print(f"  {spec.show.name} {spec.setup} #{spec.n} -> {spec.dir}")
+    if args.dry_run or not specs:
+        return
+    try:
+        run.execute(specs, ledger_csv, over_budget=args.over_budget)
+    except run.BudgetError as e:
+        sys.exit(f"Stopped: {e}")
+
+
 def cmd_timings(args: argparse.Namespace) -> None:
     import csv
     from bench import timings
@@ -231,6 +257,15 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
     sub.add_parser("timings", help="stage times and tokens from every debug bundle").set_defaults(func=cmd_timings)
     sub.add_parser("claims", help="rebuild each show's first-edit claim for the bench").set_defaults(func=cmd_claims)
+    rp = sub.add_parser("run", help="run the editor on corpus shows (counts against the run budget)")
+    rp.add_argument("--set", required=True, help="name of the run set, e.g. baseline")
+    rp.add_argument("--shows", default="dev", help="dev, held_out, rest, all, or comma-separated dates")
+    rp.add_argument("--setup", default="sol-medium", help="sol-low, sol-medium, or both comma-separated")
+    rp.add_argument("--repeat", type=int, default=1)
+    rp.add_argument("--retry", action="store_true", help="run again the runs that didn't reach review")
+    rp.add_argument("--over-budget", action="store_true", help="allow runs past 110 (never past 130)")
+    rp.add_argument("--dry-run", action="store_true")
+    rp.set_defaults(func=cmd_run)
     args = parser.parse_args(argv)
     args.func(args)
 
