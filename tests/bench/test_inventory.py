@@ -74,6 +74,14 @@ def test_recording_paths_union_in_order():
     assert rec.recording_paths == ("a.mov", "b.mov")
 
 
+def test_recording_paths_from_portal_path_role_objects():
+    a = job("a", sourcePaths=[{"path": "Shows/C.mov", "role": "M"}, {"path": "Shows/L.mov", "role": "L"}])
+    b = job("b", sourcePaths=[{"path": "Shows/C.mov", "role": "M"}],
+            createdAt=datetime(2026, 11, 18, 12, tzinfo=timezone.utc))
+    [rec] = build_records([a, b], [], set())
+    assert rec.recording_paths == ("Shows/C.mov", "Shows/L.mov")
+
+
 def test_dates_sorted_and_hand_edit_without_jobs():
     recs = build_records([job("a", date="2026-11-20"), job("b", date="2026-11-18")],
                          [publication("2026-12-11", "Package Storage/Shows/2026-12-11/hand.mp4")], {"2026-12-11"})

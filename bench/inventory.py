@@ -52,7 +52,10 @@ def build_records(jobs: list[dict], publications: list[dict], manual_dates: set[
         hand = date in manual_dates or (pub is not None and aired_job is None)
         paths: list[str] = []
         for j in date_jobs:
-            paths += [p for p in (j.get("sourcePaths") or []) if p not in paths]
+            for p in j.get("sourcePaths") or []:
+                path = p["path"] if isinstance(p, dict) else p  # the Portal stores {path, role}
+                if path not in paths:
+                    paths.append(path)
         records.append(ShowRecord(date, tuple(date_jobs), None if hand else (aired_job or {}).get("id"),
                                   pub, hand, tuple(paths)))
     return records
