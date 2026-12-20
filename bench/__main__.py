@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from bench.paths import corpus_root
 
@@ -76,6 +77,43 @@ def cmd_feedback(args: argparse.Namespace) -> None:
     print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
 
 
+PACKAGE = Path(os.environ.get("INFOCUS_PACKAGE")
+               or Path.home() / "Downloads/InFocus/Show Resources/InFocus 2026 Package")
+
+
+def cmd_keys(args: argparse.Namespace) -> None:
+    from bench import keys
+    hand = []
+    for rec in load_records():
+        show = corpus_root() / rec.date
+        if not (rec.publication or {}).get("videoId"):
+            continue
+        if rec.hand_edited or not rec.aired_job_id:
+            hand.append(rec.date)
+            continue
+        job = next(j for j in rec.jobs if j["id"] == rec.aired_job_id)
+        tar = keys.bundle_for_version(show, job["id"], job["version"])
+        if tar is None:
+            print(f"{rec.date}: no debug bundle for v{job['version']}; no key")
+            continue
+        bundle = keys.read_bundle(tar)
+        key = keys.editor_key(bundle, rec)
+        try:
+            gap = keys.edl_seconds(bundle["edl"], keys.file_resolver(show, PACKAGE)) - keys.ffprobe_seconds(
+                next(show.glob("aired.*")))
+            check = f"length off by {gap:+.2f} s"
+        except FileNotFoundError as e:
+            gap, check = 0.0, f"length unchecked ({Path(str(e)).name} not here)"
+        if abs(gap) > 1.0:
+            print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
+            hand.append(rec.date)
+            continue
+        keys.write_key(show, key, keys.claim_for(bundle["brief"], rec))
+        print(f"{rec.date}: key from {key['origin']}, {check}")
+    print(f"hand edits left for alignment: {', '.join(hand) or 'none'}")
+    (corpus_root() / "hand_edits.json").write_text(json.dumps(hand))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="bench")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -89,6 +127,7 @@ def main(argv: list[str] | None = None) -> None:
     fb = sub.add_parser("feedback", help="write the producer-feedback sheet, or count its labels")
     fb.add_argument("--count", action="store_true")
     fb.set_defaults(func=cmd_feedback)
+    sub.add_parser("keys", help="answer keys from the aired editor versions").set_defaults(func=cmd_keys)
     args = parser.parse_args(argv)
     args.func(args)
 
