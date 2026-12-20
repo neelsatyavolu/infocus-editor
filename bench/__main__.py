@@ -211,6 +211,43 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(f"Stopped: {e}")
 
 
+def score_set(name: str) -> list[dict]:
+    from bench import score
+    rows = []
+    for run_dir in sorted((corpus_root() / "runs" / name).glob("*-sol-*-*")):
+        show, _, rest = run_dir.name.partition("-sol-")
+        setup, _, n = ("sol-" + rest).rpartition("-")
+        key_path, claim_path = (corpus_root() / show / "golden" / "expected.json",
+                                corpus_root() / show / "bench" / "claim.json")
+        if not key_path.exists():
+            print(f"{run_dir.name}: no answer key; not scored")
+            continue
+        row = score.score_run(run_dir, json.loads(key_path.read_text()), json.loads(claim_path.read_text()))
+        rows.append({"show": show, "setup": setup, "n": int(n), **row})
+    return rows
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    from bench import ledger, report
+    rows = score_set(args.set)
+    held = set(json.loads((corpus_root() / "split.json").read_text())["held_out"])
+    out = [f"# Run set {args.set}", "", report.table(rows, held)]
+    baseline_path = corpus_root() / "runs" / "baseline.json"
+    if args.against:
+        base = json.loads(baseline_path.read_text())
+        dev = set(json.loads((corpus_root() / "split.json").read_text())["dev"])
+        ok, reasons = report.gate({s: r for s, r in base.items() if s in dev},
+                                  {r["show"]: r for r in rows if r["show"] in dev})
+        out += ["", f"## Ship gate against the baseline: {'PASS' if ok else 'FAIL'}", ""]
+        out += [f"- {r}" for r in reasons]
+    out += ["", f"Agent runs started so far: {ledger.count(corpus_root() / 'runs' / 'ledger.csv')} of the 110 budget."]
+    path = corpus_root() / "runs" / args.set / "report.md"
+    path.write_text("\n".join(out) + "\n")
+    if args.save_baseline:
+        baseline_path.write_text(json.dumps({r["show"]: r for r in rows if r["n"] == 1}, indent=1))
+    print("\n".join(out))
+
+
 def cmd_timings(args: argparse.Namespace) -> None:
     import csv
     from bench import timings
@@ -266,6 +303,11 @@ def main(argv: list[str] | None = None) -> None:
     rp.add_argument("--over-budget", action="store_true", help="allow runs past 110 (never past 130)")
     rp.add_argument("--dry-run", action="store_true")
     rp.set_defaults(func=cmd_run)
+    rep = sub.add_parser("report", help="score a run set; optionally save it as the baseline or gate it")
+    rep.add_argument("--set", required=True)
+    rep.add_argument("--save-baseline", action="store_true")
+    rep.add_argument("--against", action="store_true", help="apply the ship gate against runs/baseline.json")
+    rep.set_defaults(func=cmd_report)
     args = parser.parse_args(argv)
     args.func(args)
 
