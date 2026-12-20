@@ -88,3 +88,18 @@ def file_resolver(show: Path, package_dir: Path) -> Callable[[str], float]:
             raise FileNotFoundError(local)
         return ffprobe_seconds(local)
     return seconds
+
+
+def aired_file(show: Path) -> Path | None:
+    """The one finished aired file; None when there's none, only partial downloads, or more than one."""
+    import re
+    done = [p for p in show.glob("aired.*") if p.suffix != ".part" and not re.fullmatch(r"aired\.f\d+\..+", p.name)]
+    return done[0] if len(done) == 1 else None
+
+
+def length_gap(edl: dict[str, Any], file_seconds: Callable[[str], float], aired: Path) -> float | None:
+    """Edit-list length minus the aired file's; None when a file segment isn't here to measure."""
+    try:
+        return edl_seconds(edl, file_seconds) - ffprobe_seconds(aired)
+    except FileNotFoundError:
+        return None

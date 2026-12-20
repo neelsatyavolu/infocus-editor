@@ -25,7 +25,10 @@ def _frame(path: Path, t: float) -> Image.Image:
 def sheet(show: Path, out: Path) -> Path:
     key = json.loads((show / "golden" / "expected.json").read_text())
     fps = Fraction(key["fps"])
-    aired = next(show.glob("aired.*"))
+    from bench.keys import aired_file
+    aired = aired_file(show)
+    if aired is None:
+        raise FileNotFoundError(f"{show}: no single finished aired file")
     recording = next((show / "recordings").glob("*.mov"))
     pairs = []
     for take in (s for s in key["segments"] if s["kind"] == "source"):

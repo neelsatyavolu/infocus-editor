@@ -1,8 +1,7 @@
 """Which shows the winter work may look at (dev, rest) and which wait for the final check (held out).
 
 Only shows the bench can re-run count: those with a brief (`golden/claim.json`). A quarter (rounded up) are
-held out, with one of every recording kind that has two or more shows, drawn from shows producers said
-nothing about (their feedback was read while building the corpus, so holding those out would hide nothing). Dev is 6 of the rest: every kind
+held out, at random, with one of every recording kind that has two or more shows. Dev is 6 of the rest: every kind
 present, then the shows producers said most about. The split is saved once and never silently changed.
 """
 from __future__ import annotations
@@ -50,12 +49,10 @@ def split(shows: list[dict], seed: int = SEED) -> dict[str, list[str]]:
     by_kind: dict[str, list[dict]] = {}
     for s in shows:
         by_kind.setdefault(s["kind"], []).append(s)
-    quiet = lambda group: [s for s in group if not s["feedback"]] or group  # noqa: E731
-    held: list[str] = [rng.choice(quiet(group))["date"] for _, group in sorted(by_kind.items()) if len(group) >= 2]
-    spare = [s for s in shows if s["date"] not in held and len(by_kind[s["kind"]]) >= 2]
+    held: list[str] = [rng.choice(group)["date"] for _, group in sorted(by_kind.items()) if len(group) >= 2]
+    spare = [s["date"] for s in shows if s["date"] not in held and len(by_kind[s["kind"]]) >= 2]
     rng.shuffle(spare)
-    spare.sort(key=lambda s: bool(s["feedback"]))  # shows producers said nothing about are held out first
-    held += [s["date"] for s in spare][:max(0, math.ceil(len(shows) / 4) - len(held))]
+    held += spare[:max(0, math.ceil(len(shows) / 4) - len(held))]
     left = [s for s in shows if s["date"] not in held]
     ranked = sorted(left, key=lambda s: (-s["feedback"], s["date"]))
     dev = [next(s for s in ranked if s["kind"] == k)["date"] for k in sorted({s["kind"] for s in left})]

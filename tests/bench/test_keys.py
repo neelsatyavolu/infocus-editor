@@ -72,3 +72,21 @@ def test_edl_seconds_counts_source_frames_and_file_lengths():
     lengths = {"{PACKAGE}/intro.mp4": 5.0, "{PACKAGE}/outro.mp4": 4.0}
     seconds = keys.edl_seconds(EDL, lambda path: lengths[path])
     assert abs(seconds - (9.0 + (8242 - 1158) * 1001 / 60000)) < 1e-6
+
+
+def test_aired_file_skips_partial_downloads(tmp_path: Path):
+    assert keys.aired_file(tmp_path) is None
+    (tmp_path / "aired.mp4.part").write_bytes(b"x")
+    (tmp_path / "aired.f137.mp4").write_bytes(b"x")
+    assert keys.aired_file(tmp_path) is None
+    (tmp_path / "aired.mp4").write_bytes(b"x")
+    assert keys.aired_file(tmp_path) == tmp_path / "aired.mp4"
+    (tmp_path / "aired.webm").write_bytes(b"x")
+    assert keys.aired_file(tmp_path) is None  # two finished files: can't tell which aired
+
+
+def test_length_gap_is_none_when_a_package_is_missing(tmp_path: Path):
+    edl = {"fps": "60000/1001", "segments": [{"kind": "file", "path": "{PACKAGE}/x.mp4"}]}
+    def resolver(path: str) -> Path:
+        raise FileNotFoundError(path)
+    assert keys.length_gap(edl, resolver, tmp_path / "aired.mp4") is None

@@ -76,9 +76,6 @@ def test_kind_reads_both_recordings_shapes(tmp_path: Path):
     assert [split._kind(tmp_path / x) for x in "abc"] == ["multicam", "program", "green"]
 
 
-def test_held_out_avoids_shows_with_feedback():
-    shows = ([{"date": f"m{i}", "kind": "multicam", "feedback": int(i < 2)} for i in range(5)]
-             + [{"date": f"g{i}", "kind": "green", "feedback": int(i > 0)} for i in range(4)])
-    got = split.split(shows)
-    fb = {s["date"]: s["feedback"] for s in shows}
-    assert all(fb[d] == 0 for d in got["held_out"]), got
+def test_held_out_does_not_depend_on_feedback():
+    quiet = [{**x, "feedback": 0} for x in SHOWS]
+    assert split.split(SHOWS)["held_out"] == split.split(quiet)["held_out"]

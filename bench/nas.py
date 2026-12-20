@@ -47,11 +47,18 @@ def stat_command(drive_paths: list[str]) -> str:
     return f"stat -c '%s\t%n' {words} 2>/dev/null; true"
 
 
+def _checked(proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+    """ssh exits 255 when it can't connect or log in; the remote command itself always exits 0."""
+    if proc.returncode == 255:
+        raise NasError("ssh to the NAS failed (Cloudflare Access session or SSHPASS?)")
+    return proc
+
+
 def locate(drive_paths: list[str], run: Run = subprocess.run) -> dict[str, Remote]:
     """Where each Drive path is on the NAS now (live first, else the recycle bin) and its size."""
     if not drive_paths:
         return {}
-    proc = run(ssh_args(stat_command(drive_paths)), capture_output=True, check=False)
+    proc = _checked(run(ssh_args(stat_command(drive_paths)), capture_output=True, check=False))
     seen: dict[str, int] = {}
     for line in proc.stdout.decode().splitlines():
         size, _, name = line.partition("\t")
@@ -69,7 +76,7 @@ def locate(drive_paths: list[str], run: Run = subprocess.run) -> dict[str, Remot
 def list_names(drive_dir: str, run: Run = subprocess.run) -> list[str]:
     """File names in a Drive folder, live and recycled together."""
     live, recycled = (shlex.quote(c) for c in _candidates(drive_dir))
-    proc = run(ssh_args(f"ls -1 {live} {recycled} 2>/dev/null; true"), capture_output=True, check=False)
+    proc = _checked(run(ssh_args(f"ls -1 {live} {recycled} 2>/dev/null; true"), capture_output=True, check=False))
     return sorted({n for n in proc.stdout.decode().splitlines() if n and not n.endswith(":")})
 
 

@@ -96,18 +96,18 @@ def cmd_keys(args: argparse.Namespace) -> None:
         if tar is None:
             print(f"{rec.date}: no debug bundle for v{job['version']}; no key")
             continue
+        aired = keys.aired_file(show)
+        if aired is None:
+            print(f"{rec.date}: no single finished aired file; no key")
+            continue
         bundle = keys.read_bundle(tar)
-        key = keys.editor_key(bundle, rec)
-        try:
-            gap = keys.edl_seconds(bundle["edl"], keys.file_resolver(show, PACKAGE)) - keys.ffprobe_seconds(
-                next(show.glob("aired.*")))
-            check = f"length off by {gap:+.2f} s"
-        except FileNotFoundError as e:
-            gap, check = 0.0, f"length unchecked ({Path(str(e)).name} not here)"
-        if abs(gap) > 1.0:
+        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, PACKAGE), aired)
+        check = "length unchecked (a package isn't here)" if gap is None else f"length off by {gap:+.2f} s"
+        if gap is not None and abs(gap) > 1.0:
             print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
             hand.append(rec.date)
             continue
+        key = {**keys.editor_key(bundle, rec), "verified": gap is not None}
         keys.write_key(show, key, keys.claim_for(bundle["brief"], rec))
         print(f"{rec.date}: key from {key['origin']}, {check}")
     (corpus_root() / "hand_edits.json").write_text(json.dumps(hand))
@@ -116,10 +116,10 @@ def cmd_keys(args: argparse.Namespace) -> None:
 
 
 def hand_key_for(date: str) -> None:
-    from bench import align, cuts, handkey
+    from bench import align, cuts, handkey, keys
     show = corpus_root() / date
     recordings = sorted((show / "recordings").glob("*.mov"))
-    aired = next(show.glob("aired.*"), None)
+    aired = keys.aired_file(show)
     if len(recordings) != 1 or aired is None:
         print(f"{date}: hand key needs one recording and the aired file, found {len(recordings)}; skipped")
         return

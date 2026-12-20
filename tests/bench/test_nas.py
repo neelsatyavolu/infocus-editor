@@ -85,3 +85,10 @@ def test_pull_rejects_wrong_size(tmp_path: Path):
 
     with pytest.raises(nas.NasError, match="size"):
         nas.pull(nas.Remote("/x/a.mov", 10), tmp_path / "a.mov", run=run, wait=lambda s: None)
+
+
+def test_ssh_failure_is_an_error_not_missing_files():
+    with pytest.raises(nas.NasError, match="ssh"):
+        nas.locate(["Shows/a.mov"], run=lambda *a, **k: done(code=255))
+    with pytest.raises(nas.NasError, match="ssh"):
+        nas.list_names("Shows", run=lambda *a, **k: done(code=255))
