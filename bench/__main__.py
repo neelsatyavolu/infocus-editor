@@ -1,0 +1,187 @@
+"""`uv run python -m bench <command>`: build the semester corpus step by step."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from bench.paths import corpus_root
+
+SEMESTER = ("2026-08-01", "2026-12-31")
+
+
+def _dsn() -> str:
+    dsn = os.environ.get("PORTAL_DATABASE_URL")
+    if not dsn:
+        sys.exit("Set PORTAL_DATABASE_URL to the Portal's DIRECT_URL (it is never printed).")
+    return dsn
+
+
+def cmd_inventory(args: argparse.Namespace) -> None:
+    from bench import inventory, portal_db
+    with portal_db.connect(_dsn()) as conn:
+        jobs = portal_db.fetch_jobs(conn, args.start, args.end)
+        pubs = portal_db.fetch_publications(conn, args.start, args.end)
+        manual = portal_db.fetch_manual_dates(conn, args.start, args.end)
+        rules = portal_db.fetch_house_rules(conn)
+    records = inventory.build_records(jobs, pubs, manual)
+    root = corpus_root()
+    inventory.write_csv(inventory.to_rows(records), root / "inventory.csv")
+    (root / "records.json").write_text(
+        json.dumps([inventory.record_to_json(r) for r in records], indent=1, default=str))
+    (root / "house_rules.txt").write_text(rules or "")
+    aired = sum(1 for r in records if r.publication and r.publication.get("videoId"))
+    print(f"{len(records)} show dates, {len(jobs)} jobs, {aired} aired → {root / 'inventory.csv'}")
+
+
+def load_records() -> list:
+    from bench.inventory import record_from_json
+    path = corpus_root() / "records.json"
+    if not path.exists():
+        sys.exit("Run `python -m bench inventory` first.")
+    return [record_from_json(d) for d in json.loads(path.read_text())]
+
+
+def cmd_collect(args: argparse.Namespace) -> None:
+    import dataclasses
+
+    from bench import collect, nas
+    if not os.environ.get("SSHPASS"):
+        sys.exit("Export SSHPASS with the NAS password first (see CLAUDE.md).")
+    records = [r for r in load_records() if (r.publication or {}).get("videoId")]
+    if args.dates:
+        records = [r for r in records if r.date in args.dates]
+    names = None
+    for rec in records:
+        if not rec.recording_paths:
+            names = names if names is not None else nas.list_names("Shows")
+            rec = dataclasses.replace(rec, recording_paths=tuple(collect.recordings_by_date(rec.date, names)))
+        print(f"{rec.date}: pulling …", flush=True)
+        collect.collect_show(rec, corpus_root())
+        meta = json.loads((corpus_root() / rec.date / "show.json").read_text())
+        note = f" (missing: {', '.join(meta['missing'])})" if meta["missing"] else ""
+        print(f"{rec.date}: done, aired from {meta['aired_source']}{note}", flush=True)
+
+
+def cmd_feedback(args: argparse.Namespace) -> None:
+    from bench import feedback
+    sheet = corpus_root() / "feedback.csv"
+    if args.count:
+        for kind, n in feedback.count(sheet).items():
+            print(f"{n:3d}  {kind}")
+        return
+    items = feedback.extract(load_records())
+    feedback.write_sheet(items, sheet)
+    print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
+
+
+PACKAGE = Path(os.environ.get("INFOCUS_PACKAGE")
+               or Path.home() / "Downloads/InFocus/Show Resources/InFocus 2026 Package")
+
+
+def cmd_keys(args: argparse.Namespace) -> None:
+    from bench import keys
+    hand = []
+    for rec in load_records():
+        show = corpus_root() / rec.date
+        if not (rec.publication or {}).get("videoId"):
+            continue
+        if rec.hand_edited or not rec.aired_job_id:
+            hand.append(rec.date)
+            continue
+        job = next(j for j in rec.jobs if j["id"] == rec.aired_job_id)
+        tar = keys.bundle_for_version(show, job["id"], job["version"])
+        if tar is None:
+            print(f"{rec.date}: no debug bundle for v{job['version']}; no key")
+            continue
+        aired = keys.aired_file(show)
+        if aired is None:
+            print(f"{rec.date}: no single finished aired file; no key")
+            continue
+        bundle = keys.read_bundle(tar)
+        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, PACKAGE), aired)
+        check = "length unchecked (a package isn't here)" if gap is None else f"length off by {gap:+.2f} s"
+        if gap is not None and abs(gap) > 1.0:
+            print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
+            hand.append(rec.date)
+            continue
+        key = {**keys.editor_key(bundle, rec), "verified": gap is not None}
+        keys.write_key(show, key, keys.claim_for(bundle["brief"], rec))
+        print(f"{rec.date}: key from {key['origin']}, {check}")
+    (corpus_root() / "hand_edits.json").write_text(json.dumps(hand))
+    for date in hand:
+        hand_key_for(date)
+
+
+def hand_key_for(date: str) -> None:
+    from bench import align, cuts, handkey, keys
+    show = corpus_root() / date
+    recordings = sorted((show / "recordings").glob("*.mov"))
+    aired = keys.aired_file(show)
+    if len(recordings) != 1 or aired is None:
+        print(f"{date}: hand key needs one recording and the aired file, found {len(recordings)}; skipped")
+        return
+    files = {"main": recordings[0]}
+    spans = align.align(align.envelope_of(aired), {"main": align.envelope_of(recordings[0])})
+    spans = cuts.refine(aired, spans, files)
+    try:
+        key = handkey.hand_key(spans, cuts.probe_fps(recordings[0]), "M")
+    except handkey.KeyError_ as e:
+        print(f"{date}: {e}; no key")
+        return
+    golden = show / "golden"
+    golden.mkdir(exist_ok=True)
+    (golden / "expected.json").write_text(json.dumps(key, indent=2))
+    unknown = sum(x.get("seconds", 0) for x in key["segments"] if x["kind"] == "unknown")
+    takes = sum(1 for x in key["segments"] if x["kind"] == "source")
+    print(f"{date}: hand key, {takes} takes, min confidence {key['min_confidence']:.2f}, {unknown:.1f} s unknown")
+
+
+def cmd_split(args: argparse.Namespace) -> None:
+    from bench import split
+    facts = split.show_facts(corpus_root())
+    result = split.split(facts)
+    split.save(result, corpus_root() / "split.json", force=args.force)
+    print(json.dumps(result))
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    from bench import review
+    for date in json.loads((corpus_root() / "hand_edits.json").read_text()):
+        show = corpus_root() / date
+        if (show / "golden" / "expected.json").exists():
+            print(review.sheet(show, corpus_root() / "review" / f"{date}.jpg"))
+
+
+def cmd_summary(args: argparse.Namespace) -> None:
+    from bench import summary
+    print(summary.write(corpus_root()))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="bench")
+    sub = parser.add_subparsers(dest="command", required=True)
+    inv = sub.add_parser("inventory", help="read the Portal (read-only) and list the semester's shows")
+    inv.add_argument("--from", dest="start", default=SEMESTER[0])
+    inv.add_argument("--to", dest="end", default=SEMESTER[1])
+    inv.set_defaults(func=cmd_inventory)
+    col = sub.add_parser("collect", help="pull recordings, aired files and debug bundles from the NAS")
+    col.add_argument("--date", dest="dates", action="append", help="only this show date (repeatable)")
+    col.set_defaults(func=cmd_collect)
+    fb = sub.add_parser("feedback", help="write the producer-feedback sheet, or count its labels")
+    fb.add_argument("--count", action="store_true")
+    fb.set_defaults(func=cmd_feedback)
+    sub.add_parser("keys", help="answer keys from the aired editor versions").set_defaults(func=cmd_keys)
+    sp = sub.add_parser("split", help="choose held-out and dev shows (once)")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_split)
+    sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
+    sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
