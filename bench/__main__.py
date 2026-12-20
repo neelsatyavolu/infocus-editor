@@ -156,6 +156,31 @@ def cmd_review(args: argparse.Namespace) -> None:
             print(review.sheet(show, corpus_root() / "review" / f"{date}.jpg"))
 
 
+FIXTURE_CLAIMS = {"2026-10-21": Path("~/InFocusEditor/fixtures/2026-10-21/golden/claim.json").expanduser()}
+
+
+def cmd_claims(args: argparse.Namespace) -> None:
+    from bench import claims
+    rules_path = corpus_root() / "house_rules.txt"
+    rules = rules_path.read_text() if rules_path.exists() else ""
+    for rec in load_records():
+        show = corpus_root() / rec.date
+        if not (rec.publication or {}).get("videoId"):
+            continue
+        out = show / "bench" / "claim.json"
+        if rec.date in FIXTURE_CLAIMS and FIXTURE_CLAIMS[rec.date].exists():
+            claim, how = json.loads(FIXTURE_CLAIMS[rec.date].read_text()), "fixture claim"
+        else:
+            try:
+                claim, how = claims.first_edit(show, rec, rules), "first edit"
+            except claims.ClaimError as e:
+                print(f"{rec.date}: skipped ({e})")
+                continue
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(json.dumps(claim, indent=1))
+        print(f"{rec.date}: {how}, {len(claim['downloads'])} files")
+
+
 def cmd_timings(args: argparse.Namespace) -> None:
     import csv
     from bench import timings
@@ -201,6 +226,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
     sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
     sub.add_parser("timings", help="stage times and tokens from every debug bundle").set_defaults(func=cmd_timings)
+    sub.add_parser("claims", help="rebuild each show's first-edit claim for the bench").set_defaults(func=cmd_claims)
     args = parser.parse_args(argv)
     args.func(args)
 
