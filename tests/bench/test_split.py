@@ -79,3 +79,18 @@ def test_kind_reads_both_recordings_shapes(tmp_path: Path):
 def test_held_out_does_not_depend_on_feedback():
     quiet = [{**x, "feedback": 0} for x in SHOWS]
     assert split.split(SHOWS)["held_out"] == split.split(quiet)["held_out"]
+
+
+def test_summary_times_per_stage(tmp_path: Path):
+    (tmp_path / "split.json").write_text(json.dumps({"held_out": ["2026-12-04"], "dev": [], "rest": []}))
+    (tmp_path / "timings.csv").write_text(
+        "date,bundle,version,kind,download_s,analyze_s,total_s,agent_turns,input_tokens,cached_input_tokens,output_tokens\n"
+        "2026-12-02,a,1,edit,60,600,1200,1,10,5,1\n"
+        "2026-12-04,b,1,edit,120,,1800,1,10,5,1\n"
+        "2026-12-04,c,2,fix,30,,300,1,10,5,1\n")
+    text = summary.render(tmp_path)
+    section = text.split("## Time per stage")[1]
+    assert "| analyze | 10.0 | 10.0 | 1 |" in section  # minutes: median, max, runs (first edits)
+    assert "| download | 1.5 | 2.0 | 2 |" in section
+    assert "| total | 25.0 | 30.0 | 2 |" in section
+    assert "| download | 0.5 | 0.5 | 1 |" in section.split("Fix runs")[1]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from statistics import median
 
 
 def _rows(path: Path) -> list[dict]:
@@ -18,6 +19,25 @@ def _key_line(show: Path) -> str:
     takes = sum(1 for s in key["segments"] if s.get("kind") == "source")
     conf = key.get("min_confidence")
     return f"| {show.name} | {key['origin']} | {takes} | {'' if conf is None else f'{conf:.2f}'} |"
+
+
+def _stage_table(rows: list[dict]) -> list[str]:
+    stages = [c[:-2] for c in (rows[0].keys() if rows else []) if c.endswith("_s") and c != "total_s"] + ["total"]
+    out = ["| Stage | Median min | Max min | Runs |", "|---|---|---|---|"]
+    for stage in stages:
+        mins = [float(r[f"{stage}_s"]) / 60 for r in rows if r.get(f"{stage}_s")]
+        if mins:
+            out.append(f"| {stage} | {median(mins):.1f} | {max(mins):.1f} | {len(mins)} |")
+    return out
+
+
+def _timings(corpus: Path) -> list[str]:
+    rows = _rows(corpus / "timings.csv")
+    if not rows:
+        return []
+    return ["", "## Time per stage (studio Mac, every semester run)", "", "First edits:", "",
+            *_stage_table([r for r in rows if r["kind"] == "edit"]), "", "Fix runs:", "",
+            *_stage_table([r for r in rows if r["kind"] == "fix"])]
 
 
 def render(corpus: Path) -> str:
@@ -39,6 +59,7 @@ def render(corpus: Path) -> str:
     lines += [f"| {r['date']} | {r['source']} | {r['kinds']} | {r['text'][:160].replace('|', '/')} |" for r in fb]
     lines += ["", "## Answer keys", "", "| Show | Origin | Takes | Lowest confidence |", "|---|---|---|---|"]
     lines += [_key_line(corpus / r["date"]) for r in inv if r["date"] not in held]
+    lines += _timings(corpus)
     return "\n".join(lines) + "\n"
 
 

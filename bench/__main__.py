@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tarfile
 import os
 import sys
 from pathlib import Path
@@ -155,6 +156,26 @@ def cmd_review(args: argparse.Namespace) -> None:
             print(review.sheet(show, corpus_root() / "review" / f"{date}.jpg"))
 
 
+def cmd_timings(args: argparse.Namespace) -> None:
+    import csv
+    from bench import timings
+    rows = []
+    for show in sorted(p for p in corpus_root().iterdir() if (p / "debug").is_dir()):
+        for tar in sorted((show / "debug").glob("*.tar.gz")):
+            try:
+                rows.append({"date": show.name, **timings.for_bundle(tar)})
+            except (tarfile.TarError, OSError, ValueError) as e:
+                print(f"{show.name}: skipped {tar.name} ({e.__class__.__name__})")
+    fields = ["date", "bundle", "version", "kind"]
+    fields += sorted({k for r in rows for k in r if k.endswith("_s") and k != "total_s"})
+    fields += ["total_s", "agent_turns", "input_tokens", "cached_input_tokens", "output_tokens"]
+    with (corpus_root() / "timings.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(rows)} bundles -> {corpus_root() / 'timings.csv'}")
+
+
 def cmd_summary(args: argparse.Namespace) -> None:
     from bench import summary
     print(summary.write(corpus_root()))
@@ -179,6 +200,7 @@ def main(argv: list[str] | None = None) -> None:
     sp.set_defaults(func=cmd_split)
     sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
     sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
+    sub.add_parser("timings", help="stage times and tokens from every debug bundle").set_defaults(func=cmd_timings)
     args = parser.parse_args(argv)
     args.func(args)
 
