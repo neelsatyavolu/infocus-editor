@@ -1,0 +1,185 @@
+"""Score one run against its show's answer key: airable, quality out of 100, time and API-equivalent cost.
+
+The rules are the November bench's (experiments/model-bench/score.py), generalised from 10-21 to every show:
+- **airable**: the run reached review, wrote an edit list, kept intro first and outro last, used nothing from before
+  the old intro or after the old outro, passed verify (peaks at -6 dBFS) and left covers clean.
+- **cuts (40)**: takes are compared after merging back-to-back segments (a cut between them is invisible). Each key
+  take is paired with the run take of the same recording that overlaps it most. Full marks within the key's
+  `cut_tolerance_frames`, none at 180 frames. Unpaired takes on either side score 0.
+- **cards (40)**: each announcement in the claim against the run's best card for it (facts kept, none invented,
+  short points).
+- **covers and names (10)**: names on name bars must be anchors (first or full name). When the key lists overlays,
+  half the marks are for having at least as many.
+- **self-flags (10)**: as in November.
+
+A run dir (`<run>/jobs/<job>/show`, `<run>/result.json`) and an extracted debug bundle (`<bundle>/show`,
+`<bundle>/result.json` holding the completed result) are both read.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from bench import prices, timings
+
+ZERO_AT = 180
+PEAK_DBFS, PEAK_TOL = -6.0, 0.3
+
+FACT_RE = re.compile(
+    r"https?://\S+|\b[\w.-]+\.(?:com|org|net|io|ly|gg|me)/\S*|\b\d{1,2}:\d{2}\b|\b\d+(?:st|nd|rd|th)?\b|"
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|"
+    r"\b(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*day\b", re.IGNORECASE)
+
+
+def facts(text: str) -> set[str]:
+    out = set()
+    for m in FACT_RE.findall(text.lower()):
+        m = re.sub(r"(st|nd|rd|th)$", "", m) if re.fullmatch(r"\d+(st|nd|rd|th)", m) else m
+        out.add(m[:3] if m.isalpha() else m.rstrip(".,;"))
+    return out
+
+
+def card_score(card: dict | None, announcement: str) -> float:
+    if not card or not card.get("title") or not card.get("points"):
+        return 0.0
+    want = facts(announcement)
+    got = facts(" ; ".join([str(card.get("title") or "")] + [str(p) for p in card.get("points") or []]))
+    kept = len(want & got) / len(want) if want else 1.0
+    readable = all(str(p).strip() and len(str(p)) <= 60 for p in card["points"])
+    return 0.5 * kept + 0.3 * (not (got - want)) + 0.2 * readable
+
+
+def frame_score(d: int, slack: int) -> float:
+    return 1.0 if d <= slack else max(0.0, 1 - (d - slack) / (ZERO_AT - slack))
+
+
+def _job_dir(run: Path) -> Path:
+    jobs = sorted((run / "jobs").glob("*/show")) if (run / "jobs").is_dir() else []
+    return jobs[-1].parent if jobs else run
+
+
+def _read(path: Path) -> dict[str, Any] | None:
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def takes(segments: list[dict]) -> list[dict]:
+    """Source segments in aired order, back-to-back ones (same recording, out == next in) merged."""
+    out: list[dict] = []
+    for s in segments:
+        if s.get("kind") != "source":
+            continue
+        if out and out[-1]["recording"] == s.get("recording") and out[-1]["out"] == s.get("in"):
+            out[-1] = {**out[-1], "out": s["out"]}
+        else:
+            out.append({"recording": s.get("recording"), "in": s.get("in", 0), "out": s.get("out", 0)})
+    return out
+
+
+def cut_score(got: list[dict], want: list[dict], slack: int) -> tuple[float, list[int]]:
+    """Share of full marks, and the frame deviations of paired takes."""
+    used: set[int] = set()
+    total, devs = 0.0, []
+    for w in want:
+        best, overlap = None, 0
+        for i, g in enumerate(got):
+            same = w["recording"] is None or g["recording"] == w["recording"]
+            o = min(g["out"], w["out"]) - max(g["in"], w["in"])
+            if i not in used and same and o > overlap:
+                best, overlap = i, o
+        if best is None:
+            continue
+        used.add(best)
+        d_in, d_out = abs(got[best]["in"] - w["in"]), abs(got[best]["out"] - w["out"])
+        devs += [d_in, d_out]
+        total += (frame_score(d_in, slack) + frame_score(d_out, slack)) / 2
+    denom = max(len(want), len(got))
+    return (total / denom if denom else 0.0), devs
+
+
+def _is_anchor(name: str, anchors: list[str]) -> bool:
+    return any(name == a or name.startswith(a + " ") for a in anchors)
+
+
+def _problems(res: dict, status: str, edl: dict, key: dict, verify: dict, completed: dict) -> list[str]:
+    out = []
+    if status != "REVIEW":
+        out.append(f"status {status}: {str(res.get('failed') or res.get('message') or '')[:160]}")
+    segs = edl.get("segments", [])
+    if not segs or "Intro" not in str(segs[0].get("path", "")) or "Outro" not in str(segs[-1].get("path", "")):
+        out.append("intro/outro not first/last")
+    first, last = key.get("intro_recording"), key.get("outro_recording")
+    for s in (s for s in segs if s.get("kind") == "source"):
+        if (first is None or s.get("recording") == first) and s.get("in", 0) < key["intro_end"] or \
+                (last is None or s.get("recording") == last) and s.get("out", 0) > key["outro_start"]:
+            out.append("a segment crosses the old intro/outro")
+            break
+    if not verify.get("pass"):
+        out.append(f"verify: {str(verify.get('failures', 'missing'))[:160]}")
+    if any(abs(r["peak"] - PEAK_DBFS) > PEAK_TOL for r in verify.get("loudness", []) if r.get("peak") is not None):
+        out.append("anchor peaks off -6 dBFS")
+    if (completed.get("checks") or {}).get("coversClean") is not True:
+        out.append("covers not clean")
+    return out
+
+
+def _cards(edl: dict, announcements: list[str]) -> float:
+    if not announcements:
+        return 1.0
+    cards = [s["card"] for s in edl.get("segments", []) if isinstance(s.get("card"), dict)]
+    return sum(max((card_score(c, a) for c in cards), default=0.0) for a in announcements) / len(announcements)
+
+
+def _covers(edl: dict, key: dict, anchors: list[str]) -> float:
+    names = [(o.get("render") or {}).get(k) for o in edl.get("overlays", []) for k in ("name1", "name2", "name")]
+    names = [n for n in names if n]
+    named = sum(_is_anchor(n, anchors) for n in names) / len(names) if names else 0.0
+    if key.get("overlays"):
+        return 5 * (len(edl.get("overlays", [])) >= len(key["overlays"])) + 5 * named
+    return 10 * named
+
+
+def _flags(completed: dict) -> int:
+    flagged = sum(1 for d in completed.get("decisions") or [] if d.get("flagged"))
+    flags = 0 if completed.get("needsReview") and not flagged else max(0, 10 - 2 * flagged)
+    return flags if not completed.get("needsReview") else min(flags, 6)
+
+
+def _cost(run: Path, job: Path) -> tuple[float | None, int]:
+    home = run / "data" / "codex-home"
+    if (home / "sessions").is_dir():
+        return prices.codex_sessions_cost(home)
+    agents = "\n".join(p.read_text(errors="replace") for p in sorted((job / "logs").glob("agent-*-codex.jsonl")))
+    usage = timings.turn_usage(agents)
+    return (prices.turn_totals_cost(usage), usage["agent_turns"]) if usage["agent_turns"] else (None, 0)
+
+
+def score_run(run: Path, key: dict, claim: dict) -> dict[str, Any]:
+    job = _job_dir(run)
+    res = _read(run / "result.json") or _read(job / "result.json") or {}
+    completed = res.get("completed") or (res if "checks" in res else {})
+    status = str(res.get("status") or ("REVIEW" if "checks" in res else "MISSING"))
+    log = job / "logs" / "editor.log"
+    found = timings.last_run(timings.stages(log.read_text(errors="replace"))) if log.is_file() else []
+    cost, requests = _cost(run, job)
+    row: dict[str, Any] = {
+        "status": status,
+        "minutes": round((res.get("elapsed_s") or sum(s.seconds for s in found)) / 60, 1),
+        "stage_minutes": {s.name: round(s.seconds / 60, 1) for s in found},
+        "cost_usd": None if cost is None else round(cost, 2), "agent_requests": requests,
+        "notes": "key unverified" if key.get("verified") is False else ""}
+    edl = _read(job / "show" / "edl.json")
+    if edl is None:
+        return {**row, "airable": False, "quality": 0, "cuts": 0, "cards": 0, "covers": 0, "flags": 0,
+                "problems": " | ".join(([] if status == "REVIEW" else [f"status {status}"]) + ["no edl.json"])}
+    verify = _read(job / "show" / "check" / "verify.json") or {}
+    problems = _problems(res, status, edl, key, verify, completed)
+    share, devs = cut_score(takes(edl.get("segments", [])), takes(key["segments"]), key["cut_tolerance_frames"])
+    brief = claim.get("brief") or {}
+    cuts, cards = 40 * share, 40 * _cards(edl, list(brief.get("announcements") or []))
+    covers, flags = _covers(edl, key, list(brief.get("anchors") or [])), _flags(completed)
+    return {**row, "airable": not problems, "quality": round(cuts + cards + covers + flags, 1),
+            "cuts": round(cuts, 1), "cards": round(cards, 1), "covers": round(covers, 1), "flags": flags,
+            "worst_cut_frames": max(devs) if devs else None,
+            "mean_cut_frames": round(sum(devs) / len(devs), 1) if devs else None, "problems": " | ".join(problems)}
