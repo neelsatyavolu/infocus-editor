@@ -108,6 +108,44 @@ def test_collect_falls_back_to_youtube(tmp_path: Path):
     assert show["aired_source"] == "youtube"
 
 
+LOG = """2026-12-03 21:03:20.246 INFO    editor.prepare: download Shows/InFocus Show 12-04-2026 Center.mov -> /Users/student/InFocusEditor/jobs/x/src/01.mov: 566.5 MB in 6.4 s (89.1 MB/s)
+2026-12-03 21:03:38.856 INFO    editor.prepare: download Package Storage/Cycle 2/Cars and Crossaints/Final Cut/CARS & CROSSAINTS - IC4.mp4 -> /Users/student/InFocusEditor/jobs/x/packages/01-CARS _ CROSSAINTS - IC4.mp4: 647.0 MB in 6.7 s (96.3 MB/s)
+"""
+
+
+def test_package_downloads_from_editor_log():
+    assert collect.package_downloads(LOG) == [
+        ("Package Storage/Cycle 2/Cars and Crossaints/Final Cut/CARS & CROSSAINTS - IC4.mp4",
+         "01-CARS _ CROSSAINTS - IC4.mp4")]
+
+
+def test_plan_packages_land_in_packages_folder(tmp_path: Path):
+    rec = record()
+    transfers = collect.plan_packages(rec, tmp_path, [("Package Storage/Cycle 2/a.mp4", "01-a.mp4")])
+    assert transfers == [collect.Transfer("Package Storage/Cycle 2/a.mp4", tmp_path / "2026-12-04/packages/01-a.mp4")]
+
+
+def test_collect_pulls_packages_named_in_bundles(tmp_path: Path):
+    import io
+    import tarfile
+    rec = record()
+    debug = tmp_path / "2026-12-04" / "debug"
+    debug.mkdir(parents=True)
+    data = LOG.encode()
+    with tarfile.open(debug / "j1-v1-a.tar.gz", "w:gz") as t:
+        info = tarfile.TarInfo("logs/editor.log")
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+    sizes = all_sizes(rec)
+    sizes[f"Package Storage/Shows/2026-12-04/editor-logs/j1-v1-a.tar.gz"] = (debug / "j1-v1-a.tar.gz").stat().st_size
+    pkg = "Package Storage/Cycle 2/Cars and Crossaints/Final Cut/CARS & CROSSAINTS - IC4.mp4"
+    sizes[pkg] = 7
+    pulled, locate, pull, free = fakes(sizes)
+    collect.collect_show(rec, tmp_path, locate=locate, pull=pull, free=free)
+    assert (tmp_path / "2026-12-04" / "packages" / "01-CARS _ CROSSAINTS - IC4.mp4").stat().st_size == 7
+    assert f"/nas/{pkg}" in pulled
+
+
 def test_collect_reports_missing_recordings(tmp_path: Path):
     rec = record()
     sizes = all_sizes(rec)
