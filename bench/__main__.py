@@ -64,6 +64,18 @@ def cmd_collect(args: argparse.Namespace) -> None:
         print(f"{rec.date}: done, aired from {meta['aired_source']}{note}", flush=True)
 
 
+def cmd_feedback(args: argparse.Namespace) -> None:
+    from bench import feedback
+    sheet = corpus_root() / "feedback.csv"
+    if args.count:
+        for kind, n in feedback.count(sheet).items():
+            print(f"{n:3d}  {kind}")
+        return
+    items = feedback.extract(load_records())
+    feedback.write_sheet(items, sheet)
+    print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="bench")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -74,6 +86,9 @@ def main(argv: list[str] | None = None) -> None:
     col = sub.add_parser("collect", help="pull recordings, aired files and debug bundles from the NAS")
     col.add_argument("--date", dest="dates", action="append", help="only this show date (repeatable)")
     col.set_defaults(func=cmd_collect)
+    fb = sub.add_parser("feedback", help="write the producer-feedback sheet, or count its labels")
+    fb.add_argument("--count", action="store_true")
+    fb.set_defaults(func=cmd_feedback)
     args = parser.parse_args(argv)
     args.func(args)
 
