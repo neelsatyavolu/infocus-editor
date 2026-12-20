@@ -110,8 +110,33 @@ def cmd_keys(args: argparse.Namespace) -> None:
             continue
         keys.write_key(show, key, keys.claim_for(bundle["brief"], rec))
         print(f"{rec.date}: key from {key['origin']}, {check}")
-    print(f"hand edits left for alignment: {', '.join(hand) or 'none'}")
     (corpus_root() / "hand_edits.json").write_text(json.dumps(hand))
+    for date in hand:
+        hand_key_for(date)
+
+
+def hand_key_for(date: str) -> None:
+    from bench import align, cuts, handkey
+    show = corpus_root() / date
+    recordings = sorted((show / "recordings").glob("*.mov"))
+    aired = next(show.glob("aired.*"), None)
+    if len(recordings) != 1 or aired is None:
+        print(f"{date}: hand key needs one recording and the aired file, found {len(recordings)}; skipped")
+        return
+    files = {"main": recordings[0]}
+    spans = align.align(align.envelope_of(aired), {"main": align.envelope_of(recordings[0])})
+    spans = cuts.refine(aired, spans, files)
+    try:
+        key = handkey.hand_key(spans, cuts.probe_fps(recordings[0]), "M")
+    except handkey.KeyError_ as e:
+        print(f"{date}: {e}; no key")
+        return
+    golden = show / "golden"
+    golden.mkdir(exist_ok=True)
+    (golden / "expected.json").write_text(json.dumps(key, indent=2))
+    unknown = sum(x.get("seconds", 0) for x in key["segments"] if x["kind"] == "unknown")
+    takes = sum(1 for x in key["segments"] if x["kind"] == "source")
+    print(f"{date}: hand key, {takes} takes, min confidence {key['min_confidence']:.2f}, {unknown:.1f} s unknown")
 
 
 def main(argv: list[str] | None = None) -> None:
