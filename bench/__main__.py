@@ -236,15 +236,15 @@ def cmd_report(args: argparse.Namespace) -> None:
     if args.against:
         base = json.loads(baseline_path.read_text())
         dev = set(json.loads((corpus_root() / "split.json").read_text())["dev"])
-        ok, reasons = report.gate({s: r for s, r in base.items() if s in dev},
-                                  {r["show"]: r for r in rows if r["show"] in dev})
+        cand = report.gate_rows([r for r in rows if r["show"] in dev], args.setup)
+        ok, reasons = report.gate({s: r for s, r in base.items() if s in dev}, cand)
         out += ["", f"## Ship gate against the baseline: {'PASS' if ok else 'FAIL'}", ""]
         out += [f"- {r}" for r in reasons]
     out += ["", f"Agent runs started so far: {ledger.count(corpus_root() / 'runs' / 'ledger.csv')} of the 110 budget."]
     path = corpus_root() / "runs" / args.set / "report.md"
     path.write_text("\n".join(out) + "\n")
     if args.save_baseline:
-        baseline_path.write_text(json.dumps({r["show"]: r for r in rows if r["n"] == 1}, indent=1))
+        baseline_path.write_text(json.dumps(report.baseline_rows(rows, held, args.setup), indent=1))
     print("\n".join(out))
 
 
@@ -305,8 +305,10 @@ def main(argv: list[str] | None = None) -> None:
     rp.set_defaults(func=cmd_run)
     rep = sub.add_parser("report", help="score a run set; optionally save it as the baseline or gate it")
     rep.add_argument("--set", required=True)
-    rep.add_argument("--save-baseline", action="store_true")
-    rep.add_argument("--against", action="store_true", help="apply the ship gate against runs/baseline.json")
+    rep.add_argument("--save-baseline", action="store_true", help="save this set's non-held-out first runs")
+    rep.add_argument("--setup", default="sol-medium", help="the setup the baseline and the gate use")
+    rep.add_argument("--against", action="store_true", help="apply the ship gate against runs/baseline.json "
+                     "(a show's latest repeat counts: re-run one with --shows <date> --repeat 2)")
     rep.set_defaults(func=cmd_report)
     args = parser.parse_args(argv)
     args.func(args)

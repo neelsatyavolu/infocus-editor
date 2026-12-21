@@ -1,4 +1,8 @@
-"""The run budget's ledger: one appended line per agent run started, on any Mac, by any process.
+"""The run budget's ledger: one appended line per agent run started by any process on this corpus's Mac.
+
+The bench runs only on the Mac that holds the corpus. Studio-Mac test jobs go through the Portal, not the bench,
+and are added by hand with `ledger.start` (host M04) when they finish. A lock doesn't reach across machines, so a
+second Mac with its own corpus copy would need its ledger summed in before the budget means anything.
 
 The line is written before the run starts, under an exclusive lock, so a crash or a second process can neither lose
 nor double-count a run.

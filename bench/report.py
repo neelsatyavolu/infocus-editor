@@ -27,8 +27,25 @@ def table(rows: list[dict[str, Any]], held_out: set[str]) -> str:
     return "\n".join(lines)
 
 
+def gate_rows(rows: list[dict[str, Any]], setup: str) -> dict[str, dict]:
+    """One row per show for the gate: this setup only, and its latest repeat (a re-run replaces the first try)."""
+    out: dict[str, dict] = {}
+    for r in rows:
+        if r.get("setup") == setup and (r["show"] not in out or r["n"] > out[r["show"]]["n"]):
+            out[r["show"]] = r
+    return out
+
+
+def baseline_rows(rows: list[dict[str, Any]], held_out: set[str], setup: str) -> dict[str, dict]:
+    """What `--save-baseline` keeps: each non-held-out show's first run of this setup. Held-out scores stay out."""
+    return {r["show"]: r for r in rows if r.get("setup") == setup and r["n"] == 1 and r["show"] not in held_out}
+
+
 def gate(baseline: dict[str, dict], candidate: dict[str, dict]) -> tuple[bool, list[str]]:
-    """The spec's ship gate over the baseline's shows: (passes, reasons it doesn't)."""
+    """The spec's ship gate over the baseline's shows: (passes, reasons it doesn't). Both sides must be one setup."""
+    setups = {r.get("setup") for d in (baseline, candidate) for r in d.values()}
+    if len(setups) > 1:
+        return False, [f"setup differs: baseline and candidate must be one setup, got {', '.join(sorted(map(str, setups)))}"]
     reasons = []
     for show, base in sorted(baseline.items()):
         cand = candidate.get(show)
