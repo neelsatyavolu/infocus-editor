@@ -36,6 +36,7 @@ FACT_RE = re.compile(
 def facts(text: str) -> set[str]:
     out = set()
     for m in FACT_RE.findall(text.lower()):
+        m = re.sub(r"^https?://(?:www\.)?", "", m)
         m = re.sub(r"(st|nd|rd|th)$", "", m) if re.fullmatch(r"\d+(st|nd|rd|th)", m) else m
         out.add(m[:3] if m.isalpha() else m.rstrip(".,;"))
     return out
@@ -98,8 +99,27 @@ def cut_score(got: list[dict], want: list[dict], slack: int) -> tuple[float, lis
     return (total / denom if denom else 0.0), devs
 
 
+def _files(recordings: list[dict]) -> dict[str, tuple[str, ...]]:
+    return {r["id"]: tuple(sorted(Path(f["path"]).name for f in r.get("files", []))) for r in recordings if "id" in r}
+
+
+def recording_map(run_recordings: list[dict], key_recordings: list[dict]) -> dict[str, str]:
+    """Run recording id -> key recording id, by the files (src/NN.mov, in download order) each was built from.
+    Ids are assigned per job, so the same files can be r1 in one run and r2 in another."""
+    by_files = {files: rid for rid, files in _files(key_recordings).items()}
+    return {rid: by_files[files] for rid, files in _files(run_recordings).items() if files in by_files}
+
+
+def _renamed(edl: dict, mapping: dict[str, str]) -> dict:
+    segs = [{**s, "recording": mapping.get(s["recording"], s["recording"])} if s.get("kind") == "source" else s
+            for s in edl.get("segments", [])]
+    return {**edl, "segments": segs}
+
+
 def _is_anchor(name: str, anchors: list[str]) -> bool:
-    return any(name == a or name.startswith(a + " ") for a in anchors)
+    """Full name, first name, or a nickname the first name starts with (Ceci for Cecilia)."""
+    first = name.split(" ")[0]
+    return any(name == a or name.startswith(a + " ") or first.startswith(a) for a in anchors)
 
 
 def _problems(res: dict, status: str, edl: dict, key: dict, verify: dict, completed: dict) -> list[str]:
@@ -110,9 +130,10 @@ def _problems(res: dict, status: str, edl: dict, key: dict, verify: dict, comple
     if not segs or "Intro" not in str(segs[0].get("path", "")) or "Outro" not in str(segs[-1].get("path", "")):
         out.append("intro/outro not first/last")
     first, last = key.get("intro_recording"), key.get("outro_recording")
+    slack = key["cut_tolerance_frames"]  # the key's bounds are only known to within its own tolerance
     for s in (s for s in segs if s.get("kind") == "source"):
-        if (first is None or s.get("recording") == first) and s.get("in", 0) < key["intro_end"] or \
-                (last is None or s.get("recording") == last) and s.get("out", 0) > key["outro_start"]:
+        if (first is None or s.get("recording") == first) and s.get("in", 0) < key["intro_end"] - slack or \
+                (last is None or s.get("recording") == last) and s.get("out", 0) > key["outro_start"] + slack:
             out.append("a segment crosses the old intro/outro")
             break
     if not verify.get("pass"):
@@ -173,6 +194,8 @@ def score_run(run: Path, key: dict, claim: dict) -> dict[str, Any]:
     if edl is None:
         return {**row, "airable": False, "quality": 0, "cuts": 0, "cards": 0, "covers": 0, "flags": 0,
                 "problems": " | ".join(([] if status == "REVIEW" else [f"status {status}"]) + ["no edl.json"])}
+    run_recs = (_read(job / "show" / "recordings.json") or {}).get("recordings") or []
+    edl = _renamed(edl, recording_map(run_recs, key.get("recordings") or []))
     verify = _read(job / "show" / "check" / "verify.json") or {}
     problems = _problems(res, status, edl, key, verify, completed)
     share, devs = cut_score(takes(edl.get("segments", [])), takes(key["segments"]), key["cut_tolerance_frames"])

@@ -78,7 +78,7 @@ def test_a_failed_run_is_not_airable(tmp_path: Path):
 
 
 def test_crossing_the_old_intro_is_a_problem(tmp_path: Path):
-    run = make_run(tmp_path, [INTRO, src(50, 2000), OUTRO])
+    run = make_run(tmp_path, [INTRO, src(30, 2000), OUTRO])  # 70 frames early: past the key's 60-frame tolerance
     row = score.score_run(run, editor_key([INTRO, src(100, 2000), OUTRO]), CLAIM)
     assert row["airable"] is False and "crosses" in row["problems"]
 
@@ -114,3 +114,38 @@ def test_scores_an_extracted_debug_bundle(tmp_path: Path):
                                                     "needsReview": False}))
     row = score.score_run(bundle, hand_key([src(100, 2000)]), CLAIM)
     assert row["airable"] is True and row["cuts"] == pytest.approx(40)
+
+
+def test_a_link_matches_with_or_without_its_scheme():
+    card = {"title": "Scholarships", "points": ["bit.ly/palyscholarships"]}
+    assert score.card_score(card, "Find them at https://bit.ly/palyscholarships.") == pytest.approx(1.0)
+
+
+def test_a_nickname_matches_the_full_first_name():
+    assert score._is_anchor("Cecilia De Guzzi Cassago", ["Om", "Ceci"])
+    assert not score._is_anchor("Cecil Brown", ["Om", "Cecilia"])
+
+
+def test_a_frame_or_two_before_the_old_intro_is_not_crossing(tmp_path: Path):
+    run = make_run(tmp_path, [INTRO, src(99, 2000), OUTRO])
+    row = score.score_run(run, editor_key([INTRO, src(100, 2000), OUTRO]), CLAIM)
+    assert "crosses" not in row["problems"]
+
+
+def _recs(path: Path, pairs):
+    path.write_text(json.dumps({"recordings": [{"id": rid, "files": [{"path": f"/x/src/{f}"}]} for rid, f in pairs]}))
+
+
+def test_recordings_are_matched_by_file_not_by_id(tmp_path: Path):
+    run = make_run(tmp_path, [INTRO, src(100, 2000, rec="r1"), src(5000, 8000, rec="r2"), OUTRO])
+    _recs(run / "jobs" / "2026-12-04-job" / "show" / "recordings.json", [("r1", "01.mov"), ("r2", "02.mov")])
+    key = {**hand_key([src(100, 2000, rec="r2"), src(5000, 8000, rec="r1")]), "intro_recording": "r2",
+           "recordings": [{"id": "r1", "files": [{"path": "/old/src/02.mov"}]}, {"id": "r2", "files": [{"path": "/old/src/01.mov"}]}]}
+    row = score.score_run(run, key, CLAIM)
+    assert row["cuts"] == pytest.approx(40) and row["airable"] is True
+
+
+def test_an_editor_key_bound_allows_its_own_cut_tolerance(tmp_path: Path):
+    run = make_run(tmp_path, [INTRO, src(100, 9011), OUTRO])
+    row = score.score_run(run, editor_key([INTRO, src(100, 9000), OUTRO]), CLAIM)
+    assert "crosses" not in row["problems"]
