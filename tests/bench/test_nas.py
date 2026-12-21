@@ -92,3 +92,30 @@ def test_ssh_failure_is_an_error_not_missing_files():
         nas.locate(["Shows/a.mov"], run=lambda *a, **k: done(code=255))
     with pytest.raises(nas.NasError, match="ssh"):
         nas.list_names("Shows", run=lambda *a, **k: done(code=255))
+
+
+def test_renamed_match_allows_recycle_suffix_on_folders():
+    found = ["/volume2/InFocus Drive/#recycle/Package Storage/Cycle 2/Lodge.#1/Final Cut/Lodge.mp4",
+             "/volume2/InFocus Drive/#recycle/Package Storage/Cycle 20/Lodge/Final Cut/Lodge.mp4"]
+    assert nas.renamed_match("Package Storage/Cycle 2/Lodge/Final Cut/Lodge.mp4", found) == found[0]
+    assert nas.renamed_match("Package Storage/Cycle 3/Lodge/Final Cut/Lodge.mp4", found) is None
+    assert nas.renamed_match("Package Storage/Cycle 2/Lodge/Final Cut/Lodge 2.mp4", found) is None
+
+
+def test_locate_falls_back_to_renamed_folders():
+    renamed = "/volume2/InFocus Drive/#recycle/Package Storage/C/Lodge.#1/Lodge.mp4"
+    calls: list[str] = []
+
+    def run(args, **kw):
+        cmd = args[-1]
+        calls.append(cmd)
+        if cmd.startswith("find"):
+            assert "'/volume2/InFocus Drive/#recycle/Package Storage'" in cmd and "-name Lodge.mp4" in cmd
+            return done(renamed.encode() + b"\n")
+        if renamed in cmd:
+            return done(b"42\t" + renamed.encode() + b"\n")
+        return done(b"")
+
+    found = nas.locate(["Package Storage/C/Lodge/Lodge.mp4"], run=run)
+    assert found["Package Storage/C/Lodge/Lodge.mp4"] == nas.Remote(renamed, 42)
+    assert len(calls) == 3

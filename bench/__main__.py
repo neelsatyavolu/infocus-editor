@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tarfile
 import os
 import sys
 from pathlib import Path
@@ -77,12 +78,8 @@ def cmd_feedback(args: argparse.Namespace) -> None:
     print(f"{len(items)} items → {sheet} (fill the kinds column, then run with --count)")
 
 
-PACKAGE = Path(os.environ.get("INFOCUS_PACKAGE")
-               or Path.home() / "Downloads/InFocus/Show Resources/InFocus 2026 Package")
-
-
 def cmd_keys(args: argparse.Namespace) -> None:
-    from bench import keys
+    from bench import keys, package
     hand = []
     for rec in load_records():
         show = corpus_root() / rec.date
@@ -101,7 +98,7 @@ def cmd_keys(args: argparse.Namespace) -> None:
             print(f"{rec.date}: no single finished aired file; no key")
             continue
         bundle = keys.read_bundle(tar)
-        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, PACKAGE), aired)
+        gap = keys.length_gap(bundle["edl"], keys.file_resolver(show, package.default()), aired)
         check = "length unchecked (a package isn't here)" if gap is None else f"length off by {gap:+.2f} s"
         if gap is not None and abs(gap) > 1.0:
             print(f"{rec.date}: {check}; the aired file isn't v{job['version']}, treating it as a hand edit")
@@ -155,6 +152,122 @@ def cmd_review(args: argparse.Namespace) -> None:
             print(review.sheet(show, corpus_root() / "review" / f"{date}.jpg"))
 
 
+FIXTURE_CLAIMS = {"2026-10-21": Path("~/InFocusEditor/fixtures/2026-10-21/golden/claim.json").expanduser()}
+
+
+def cmd_claims(args: argparse.Namespace) -> None:
+    from bench import claims
+    rules_path = corpus_root() / "house_rules.txt"
+    rules = rules_path.read_text() if rules_path.exists() else ""
+    for rec in load_records():
+        show = corpus_root() / rec.date
+        if not (rec.publication or {}).get("videoId"):
+            continue
+        out = show / "bench" / "claim.json"
+        if rec.date in FIXTURE_CLAIMS and FIXTURE_CLAIMS[rec.date].exists():
+            claim, how = json.loads(FIXTURE_CLAIMS[rec.date].read_text()), "fixture claim"
+        else:
+            try:
+                claim, how = claims.first_edit(show, rec, rules), "first edit"
+            except claims.ClaimError as e:
+                print(f"{rec.date}: skipped ({e})")
+                continue
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(json.dumps(claim, indent=1))
+        print(f"{rec.date}: {how}, {len(claim['downloads'])} files")
+
+
+def pick_shows(which: str) -> list[Path]:
+    """`dev`, `held_out`, `rest` (from split.json), `all`, or comma-separated dates; only shows with a claim."""
+    root = corpus_root()
+    if which in ("dev", "held_out", "rest"):
+        dates = json.loads((root / "split.json").read_text())[which]
+    elif which == "all":
+        dates = [p.parent.parent.name for p in root.glob("*/bench/claim.json")]
+    else:
+        dates = which.split(",")
+    shows = [root / d for d in sorted(dates)]
+    missing = [s.name for s in shows if not (s / "bench" / "claim.json").exists()]
+    if missing:
+        sys.exit(f"No claim for {', '.join(missing)}; run `python -m bench claims` first.")
+    return shows
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    from bench import ledger, run
+    ledger_csv = corpus_root() / "runs" / "ledger.csv"
+    specs = run.plan(pick_shows(args.shows), args.setup.split(","), args.repeat, corpus_root() / "runs" / args.set,
+                     retry=args.retry)
+    started = ledger.count(ledger_csv)
+    print(f"{len(specs)} run(s) planned; runs started so far {started}, after this set {started + len(specs)} "
+          f"(budget {run.BUDGET}, hard stop {run.HARD_STOP})")
+    for spec in specs:
+        print(f"  {spec.show.name} {spec.setup} #{spec.n} -> {spec.dir}")
+    if args.dry_run or not specs:
+        return
+    try:
+        run.execute(specs, ledger_csv, over_budget=args.over_budget)
+    except run.BudgetError as e:
+        sys.exit(f"Stopped: {e}")
+
+
+def score_set(name: str) -> list[dict]:
+    from bench import score
+    rows = []
+    for run_dir in sorted((corpus_root() / "runs" / name).glob("*-sol-*-*")):
+        show, _, rest = run_dir.name.partition("-sol-")
+        setup, _, n = ("sol-" + rest).rpartition("-")
+        key_path, claim_path = (corpus_root() / show / "golden" / "expected.json",
+                                corpus_root() / show / "bench" / "claim.json")
+        if not key_path.exists():
+            print(f"{run_dir.name}: no answer key; not scored")
+            continue
+        row = score.score_run(run_dir, json.loads(key_path.read_text()), json.loads(claim_path.read_text()))
+        rows.append({"show": show, "setup": setup, "n": int(n), **row})
+    return rows
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    from bench import ledger, report
+    rows = score_set(args.set)
+    held = set(json.loads((corpus_root() / "split.json").read_text())["held_out"])
+    out = [f"# Run set {args.set}", "", report.table(rows, held)]
+    baseline_path = corpus_root() / "runs" / "baseline.json"
+    if args.against:
+        base = json.loads(baseline_path.read_text())
+        dev = set(json.loads((corpus_root() / "split.json").read_text())["dev"])
+        cand = report.gate_rows([r for r in rows if r["show"] in dev], args.setup)
+        ok, reasons = report.gate({s: r for s, r in base.items() if s in dev}, cand)
+        out += ["", f"## Ship gate against the baseline: {'PASS' if ok else 'FAIL'}", ""]
+        out += [f"- {r}" for r in reasons]
+    out += ["", f"Agent runs started so far: {ledger.count(corpus_root() / 'runs' / 'ledger.csv')} of the 110 budget."]
+    path = corpus_root() / "runs" / args.set / "report.md"
+    path.write_text("\n".join(out) + "\n")
+    if args.save_baseline:
+        baseline_path.write_text(json.dumps(report.baseline_rows(rows, held, args.setup), indent=1))
+    print("\n".join(out))
+
+
+def cmd_timings(args: argparse.Namespace) -> None:
+    import csv
+    from bench import timings
+    rows = []
+    for show in sorted(p for p in corpus_root().iterdir() if (p / "debug").is_dir()):
+        for tar in sorted((show / "debug").glob("*.tar.gz")):
+            try:
+                rows.append({"date": show.name, **timings.for_bundle(tar)})
+            except (tarfile.TarError, OSError, ValueError) as e:
+                print(f"{show.name}: skipped {tar.name} ({e.__class__.__name__})")
+    fields = ["date", "bundle", "version", "kind"]
+    fields += sorted({k for r in rows for k in r if k.endswith("_s") and k != "total_s"})
+    fields += ["total_s", "agent_turns", "input_tokens", "cached_input_tokens", "output_tokens"]
+    with (corpus_root() / "timings.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(rows)} bundles -> {corpus_root() / 'timings.csv'}")
+
+
 def cmd_summary(args: argparse.Namespace) -> None:
     from bench import summary
     print(summary.write(corpus_root()))
@@ -179,6 +292,24 @@ def main(argv: list[str] | None = None) -> None:
     sp.set_defaults(func=cmd_split)
     sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
     sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
+    sub.add_parser("timings", help="stage times and tokens from every debug bundle").set_defaults(func=cmd_timings)
+    sub.add_parser("claims", help="rebuild each show's first-edit claim for the bench").set_defaults(func=cmd_claims)
+    rp = sub.add_parser("run", help="run the editor on corpus shows (counts against the run budget)")
+    rp.add_argument("--set", required=True, help="name of the run set, e.g. baseline")
+    rp.add_argument("--shows", default="dev", help="dev, held_out, rest, all, or comma-separated dates")
+    rp.add_argument("--setup", default="sol-medium", help="sol-low, sol-medium, or both comma-separated")
+    rp.add_argument("--repeat", type=int, default=1)
+    rp.add_argument("--retry", action="store_true", help="run again the runs that didn't reach review")
+    rp.add_argument("--over-budget", action="store_true", help="allow runs past 110 (never past 130)")
+    rp.add_argument("--dry-run", action="store_true")
+    rp.set_defaults(func=cmd_run)
+    rep = sub.add_parser("report", help="score a run set; optionally save it as the baseline or gate it")
+    rep.add_argument("--set", required=True)
+    rep.add_argument("--save-baseline", action="store_true", help="save this set's non-held-out first runs")
+    rep.add_argument("--setup", default="sol-medium", help="the setup the baseline and the gate use")
+    rep.add_argument("--against", action="store_true", help="apply the ship gate against runs/baseline.json "
+                     "(a show's latest repeat counts: re-run one with --shows <date> --repeat 2)")
+    rep.set_defaults(func=cmd_report)
     args = parser.parse_args(argv)
     args.func(args)
 
