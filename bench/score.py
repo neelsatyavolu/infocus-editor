@@ -30,21 +30,42 @@ from bench import prices, timings
 ZERO_AT = 180
 PEAK_DBFS, PEAK_TOL = -6.0, 0.3
 
-FACT_RE = re.compile(
-    r"https?://\S+|\b[\w.-]+\.(?:com|org|net|io|ly|gg|me)/\S*|\b\d{1,2}:\d{2}\b|\b\d+(?:st|nd|rd|th)?\b|"
-    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
-    r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|"
-    r"\b(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*day\b", re.IGNORECASE)
+MIN_NICKNAME = 3
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+FACT_RE = re.compile(r"""
+    (?P<link>(?:https?://)?(?:www\.)?[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|ly|gg|me|edu|us)(?:/[^\s),;]*)?)
+  | (?<![\w./])(?P<md>\d{1,2})/(?P<mdd>\d{1,2})(?![\w/])
+  | (?P<time>\d{1,2}(?::\d{2})?)\s*(?:a\.?m\b\.?|p\.?m\b\.?)
+  | \b(?P<clock>\d{1,2}:\d{2})\b
+  | \b(?P<num>\d+)(?:st|nd|rd|th)?\b
+  | \b(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?
+        |oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b
+  | \b(?P<day>mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?
+        |sun(?:day)?)\b
+""", re.IGNORECASE | re.VERBOSE)
+
+
+def _clock(t: str) -> str:
+    return t[:-3] if t.endswith(":00") else t
 
 
 def facts(text: str) -> set[str]:
-    out = set()
+    """Dates, times, days, numbers and links in a card or an announcement, in one spelling each."""
     text = re.sub(r"(?<=\w) slash (?=\w)", "/", text.lower())
-    for m in FACT_RE.findall(text):
-        m = re.sub(r"^https?://(?:www\.)?", "", m)
-        m = re.sub(r"(st|nd|rd|th)$", "", m) if re.fullmatch(r"\d+(st|nd|rd|th)", m) else m
-        m = m[:-3] if re.fullmatch(r"\d{1,2}:00", m) else m
-        out.add(m[:3] if m.isalpha() else m.rstrip(".,;"))
+    text = re.sub(r"(?<=\w) dot (?=\w)", ".", text)
+    out: set[str] = set()
+    for m in FACT_RE.finditer(text):
+        if m["link"]:
+            out.add(re.sub(r"^(?:https?://)?(?:www\.)?", "", m["link"]).rstrip(".,;/)"))
+        elif m["md"]:
+            if 1 <= int(m["md"]) <= 12:
+                out |= {MONTHS[int(m["md"]) - 1], str(int(m["mdd"]))}
+        elif m["time"] or m["clock"]:
+            out.add(_clock(m["time"] or m["clock"]))
+        elif m["num"]:
+            out.add(str(int(m["num"])) if len(m["num"]) < 4 else m["num"])
+        else:
+            out.add((m["month"] or m["day"])[:3])
     return out
 
 
@@ -80,7 +101,7 @@ def _read(path: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text()) if path.is_file() else None
 
 
-Quiet = Callable[[str, int, int], bool]
+Quiet = Callable[[str | None, int, int], bool]
 MAX_JOIN_S = 2.0
 
 
@@ -92,8 +113,10 @@ def quiet_gaps(speech: dict[str, list[tuple[float, float]]], fps: str | float) -
     """Whether frames a..b of a recording are a short pause: at most MAX_JOIN_S, with no transcript line in it."""
     rate = _fps(fps)
 
-    def quiet(rec: str, a: int, b: int) -> bool:
-        spans = speech.get(rec)
+    only = next(iter(speech.values())) if len(speech) == 1 else None
+
+    def quiet(rec: str | None, a: int, b: int) -> bool:
+        spans = speech.get(rec) if rec is not None else only     # a hand key's takes name no recording
         if not spans or not 0 < b - a <= MAX_JOIN_S * rate:
             return False
         return not any(s < b / rate and e > a / rate for s, e in spans)
@@ -157,14 +180,17 @@ def cut_score(got: list[dict], want: list[dict], slack: int) -> tuple[float, lis
 
 
 def _files(recordings: list[dict]) -> dict[str, tuple[str, ...]]:
-    return {r["id"]: tuple(sorted(Path(f["path"]).name for f in r.get("files", []))) for r in recordings if "id" in r}
+    return {r["id"]: tuple(Path(f["path"]).name for f in r.get("files", [])) for r in recordings if "id" in r}
 
 
 def recording_map(run_recordings: list[dict], key_recordings: list[dict]) -> dict[str, str]:
     """Run recording id -> key recording id, by the files (src/NN.mov, in download order) each was built from.
-    Ids are assigned per job, so the same files can be r1 in one run and r2 in another."""
+    Ids are assigned per job, so the same files can be r1 in one run and r2 in another. Files joined in another
+    order are another recording. A run recording the key doesn't have gets an id no key recording uses."""
+    if not key_recordings:                  # hand keys don't list recordings: their ids are r1.. in file order
+        return {rid: rid for rid in _files(run_recordings)}
     by_files = {files: rid for rid, files in _files(key_recordings).items()}
-    return {rid: by_files[files] for rid, files in _files(run_recordings).items() if files in by_files}
+    return {rid: by_files.get(files, f"unmatched:{rid}") for rid, files in _files(run_recordings).items()}
 
 
 def _renamed(edl: dict, mapping: dict[str, str]) -> dict:
@@ -174,9 +200,10 @@ def _renamed(edl: dict, mapping: dict[str, str]) -> dict:
 
 
 def _is_anchor(name: str, anchors: list[str]) -> bool:
-    """Full name, first name, or a nickname the first name starts with (Ceci for Cecilia)."""
+    """Full name, first name, or a nickname of 3+ letters the first name starts with (Ceci for Cecilia)."""
     first = name.split(" ")[0]
-    return any(name == a or name.startswith(a + " ") or first.startswith(a) for a in anchors)
+    return any(name == a or name.startswith(a + " ") or (len(a) >= MIN_NICKNAME and first.startswith(a))
+               for a in anchors)
 
 
 def _problems(res: dict, status: str, edl: dict, key: dict, verify: dict, completed: dict) -> list[str]:
@@ -254,6 +281,8 @@ def score_run(run: Path, key: dict, claim: dict) -> dict[str, Any]:
     run_recs = (_read(job / "show" / "recordings.json") or {}).get("recordings") or []
     mapping = recording_map(run_recs, key.get("recordings") or [])
     edl = _renamed(edl, mapping)
+    if any(v.startswith("unmatched:") for v in mapping.values()):
+        row = {**row, "notes": "; ".join(filter(None, [row["notes"], "a run recording isn't in the key"]))}
     quiet = quiet_gaps(read_speech(job, mapping), key.get("fps") or 30)
     verify = _read(job / "show" / "check" / "verify.json") or {}
     problems = _problems(res, status, edl, key, verify, completed)

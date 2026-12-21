@@ -195,3 +195,42 @@ def test_today_and_tomorrow_written_as_dates_are_not_invented():
     card = {"title": "Candlelit Concert", "points": ["Friday, Oct 30, 7–9 PM"]}
     assert score.card_score(card, "The event is today from 7:00 to 9:00 p.m.", known) == 1.0
     assert score.card_score(card, "The event is today from 7:00 to 9:00 p.m.") == pytest.approx(0.7)
+
+
+@pytest.mark.parametrize("text, want", [
+    ("3:30pm", {"3:30"}), ("3:30 PM", {"3:30"}), ("3pm", {"3"}), ("7 p.m.", {"7"}),
+    ("Thurs, Oct 22", {"thu", "oct", "22"}), ("Wed", {"wed"}), ("Tues.", {"tue"}),
+    ("10/21", {"oct", "21"}), ("example.org", {"example.org"}),
+    ("www.example.com/x", {"example.com/x"}), ("https://www.example.com/x", {"example.com/x"}),
+])
+def test_common_time_day_date_and_link_formats(text, want):
+    assert score.facts(text) == want
+
+
+def test_a_run_recording_missing_from_the_key_never_takes_a_key_id():
+    key = [{"id": "r1", "files": [{"path": "src/02.mov"}]}, {"id": "r2", "files": [{"path": "src/01.mov"}]}]
+    run = [{"id": "r1", "files": [{"path": "src/01.mov"}, {"path": "src/02.mov"}]}]
+    mapping = score.recording_map(run, key)
+    assert mapping["r1"] not in {"r1", "r2"}
+
+
+def test_files_joined_in_another_order_are_a_different_recording():
+    key = [{"id": "r1", "files": [{"path": "src/01.mov"}, {"path": "src/03.mov"}, {"path": "src/02.mov"}]}]
+    run = [{"id": "r1", "files": [{"path": "src/01.mov"}, {"path": "src/02.mov"}, {"path": "src/03.mov"}]}]
+    assert score.recording_map(run, key)["r1"] != "r1"
+
+
+def test_a_two_letter_anchor_is_not_a_prefix_of_any_name():
+    assert score._is_anchor("Om Rajan", ["Om"])
+    assert score._is_anchor("Om", ["Om"])
+    assert not score._is_anchor("Omar Diaz", ["Om"])
+    assert score._is_anchor("Cecilia Cassago", ["Ceci"])
+
+
+def test_a_key_without_a_recording_list_keeps_the_runs_ids():
+    assert score.recording_map([{"id": "r1", "files": [{"path": "src/01.mov"}]}], []) == {"r1": "r1"}
+
+
+def test_a_hand_key_take_with_no_recording_joins_pauses_like_the_run():
+    quiet = score.quiet_gaps({"r1": [(0.0, 129.0), (132.5, 140.0)]}, "60000/1001")
+    assert len(score.takes([_src(None, 2000, 7820), _src(None, 7920, 9000)], quiet)) == 1
