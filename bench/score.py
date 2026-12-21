@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date, timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
@@ -42,18 +43,28 @@ def facts(text: str) -> set[str]:
     for m in FACT_RE.findall(text):
         m = re.sub(r"^https?://(?:www\.)?", "", m)
         m = re.sub(r"(st|nd|rd|th)$", "", m) if re.fullmatch(r"\d+(st|nd|rd|th)", m) else m
+        m = m[:-3] if re.fullmatch(r"\d{1,2}:00", m) else m
         out.add(m[:3] if m.isalpha() else m.rstrip(".,;"))
     return out
 
 
-def card_score(card: dict | None, announcement: str) -> float:
+def date_facts(show: str) -> set[str]:
+    """Facts a card may state for "today" and "tomorrow": the show date and the day after."""
+    m = re.search(r"(\d{2})-(\d{2})-(\d{4})", show)
+    if not m:
+        return set()
+    day = date(int(m[3]), int(m[1]), int(m[2]))
+    return set().union(*(facts(d.strftime("%B %d %A").replace(" 0", " ")) for d in (day, day + timedelta(days=1))))
+
+
+def card_score(card: dict | None, announcement: str, known: set[str] = frozenset()) -> float:
     if not card or not card.get("title") or not card.get("points"):
         return 0.0
     want = facts(announcement)
     got = facts(" ; ".join([str(card.get("title") or "")] + [str(p) for p in card.get("points") or []]))
     kept = len(want & got) / len(want) if want else 1.0
     readable = all(str(p).strip() and len(str(p)) <= 60 for p in card["points"])
-    return 0.5 * kept + 0.3 * (not (got - want)) + 0.2 * readable
+    return 0.5 * kept + 0.3 * (not (got - want - known)) + 0.2 * readable
 
 
 def frame_score(d: int, slack: int) -> float:
@@ -191,11 +202,11 @@ def _problems(res: dict, status: str, edl: dict, key: dict, verify: dict, comple
     return out
 
 
-def _cards(edl: dict, announcements: list[str]) -> float:
+def _cards(edl: dict, announcements: list[str], known: set[str] = frozenset()) -> float:
     if not announcements:
         return 1.0
     cards = [s["card"] for s in edl.get("segments", []) if isinstance(s.get("card"), dict)]
-    return sum(max((card_score(c, a) for c in cards), default=0.0) for a in announcements) / len(announcements)
+    return sum(max((card_score(c, a, known) for c in cards), default=0.0) for a in announcements) / len(announcements)
 
 
 def _covers(edl: dict, key: dict, anchors: list[str]) -> float:
@@ -249,7 +260,8 @@ def score_run(run: Path, key: dict, claim: dict) -> dict[str, Any]:
     share, devs = cut_score(takes(edl.get("segments", []), quiet), takes(key["segments"], quiet),
                             key["cut_tolerance_frames"])
     brief = claim.get("brief") or {}
-    cuts, cards = 40 * share, 40 * _cards(edl, list(brief.get("announcements") or []))
+    cuts, cards = 40 * share, 40 * _cards(edl, list(brief.get("announcements") or []),
+                                         date_facts(str(key.get("show") or "")))
     covers, flags = _covers(edl, key, list(brief.get("anchors") or [])), _flags(completed)
     return {**row, "airable": not problems, "quality": round(cuts + cards + covers + flags, 1),
             "cuts": round(cuts, 1), "cards": round(cards, 1), "covers": round(covers, 1), "flags": flags,

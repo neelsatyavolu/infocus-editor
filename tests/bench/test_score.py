@@ -181,3 +181,17 @@ def test_a_long_gap_or_no_transcript_stays_a_cut():
     quiet = score.quiet_gaps({"r1": [(0.0, 10.0), (200.0, 210.0)]}, "60000/1001")
     assert len(score.takes([_src("r1", 2000, 7820), _src("r1", 8000, 9000)], quiet)) == 2
     assert len(score.takes([_src("r2", 2000, 7820), _src("r2", 7920, 9000)], quiet)) == 2
+
+
+def test_a_time_on_the_hour_matches_with_or_without_its_minutes():
+    card = {"title": "Candlelit Concert", "points": ["Today, 7–9 PM"]}
+    assert score.card_score(card, "The event is today from 7:00 to 9:00 p.m.") == 1.0
+    assert score.facts("doors at 7:30") == {"7:30"}
+
+
+def test_today_and_tomorrow_written_as_dates_are_not_invented():
+    known = score.date_facts("InFocus Show 10-30-2026")
+    assert known >= {"oct", "30", "fri", "31", "sat"}
+    card = {"title": "Candlelit Concert", "points": ["Friday, Oct 30, 7–9 PM"]}
+    assert score.card_score(card, "The event is today from 7:00 to 9:00 p.m.", known) == 1.0
+    assert score.card_score(card, "The event is today from 7:00 to 9:00 p.m.") == pytest.approx(0.7)
