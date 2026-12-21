@@ -149,3 +149,35 @@ def test_an_editor_key_bound_allows_its_own_cut_tolerance(tmp_path: Path):
     run = make_run(tmp_path, [INTRO, src(100, 9011), OUTRO])
     row = score.score_run(run, editor_key([INTRO, src(100, 9000), OUTRO]), CLAIM)
     assert "crosses" not in row["problems"]
+
+
+def test_words_that_start_like_a_month_are_not_dates():
+    assert score.facts("Maybe come by and decorate a mask, it's mayhem") == set()
+    assert score.facts("May 3rd, Sept 9 and December") == {"may", "3", "sep", "9", "dec"}
+
+
+def test_a_spoken_link_matches_the_written_one():
+    card = {"title": "Tickets", "points": ["palytheatre.com/tickets"]}
+    assert score.card_score(card, "Tickets at palytheatre.com slash tickets.") == 1.0
+    assert score.facts("go to bit.ly slash palyscholarships") == {"bit.ly/palyscholarships"}
+
+
+def _src(rec: str, a: int, b: int) -> dict:
+    return {"kind": "source", "recording": rec, "in": a, "out": b}
+
+
+def test_a_short_quiet_gap_between_takes_counts_as_one_take():
+    quiet = score.quiet_gaps({"r1": [(0.0, 129.0), (132.5, 140.0)]}, "60000/1001")
+    joined = score.takes([_src("r1", 2000, 7820), _src("r1", 7920, 9000)], quiet)
+    assert joined == [{"recording": "r1", "in": 2000, "out": 9000}]
+
+
+def test_a_gap_with_speech_in_it_stays_a_cut():
+    quiet = score.quiet_gaps({"r1": [(0.0, 131.0), (132.5, 140.0)]}, "60000/1001")
+    assert len(score.takes([_src("r1", 2000, 7820), _src("r1", 7920, 9000)], quiet)) == 2
+
+
+def test_a_long_gap_or_no_transcript_stays_a_cut():
+    quiet = score.quiet_gaps({"r1": [(0.0, 10.0), (200.0, 210.0)]}, "60000/1001")
+    assert len(score.takes([_src("r1", 2000, 7820), _src("r1", 8000, 9000)], quiet)) == 2
+    assert len(score.takes([_src("r2", 2000, 7820), _src("r2", 7920, 9000)], quiet)) == 2

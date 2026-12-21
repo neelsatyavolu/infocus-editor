@@ -3,7 +3,8 @@
 The rules are the November bench's (experiments/model-bench/score.py), generalised from 10-21 to every show:
 - **airable**: the run reached review, wrote an edit list, kept intro first and outro last, used nothing from before
   the old intro or after the old outro, passed verify (peaks at -6 dBFS) and left covers clean.
-- **cuts (40)**: takes are compared after merging back-to-back segments (a cut between them is invisible). Each key
+- **cuts (40)**: takes are compared after merging back-to-back segments (a cut between them is invisible) and ones split by a pause of
+  at most 2 s with no transcript line in it (trimming a pause is pacing, not a different take). Each key
   take is paired with the run take of the same recording that overlaps it most. Full marks within the key's
   `cut_tolerance_frames`, none at 180 frames. Unpaired takes on either side score 0.
 - **cards (40)**: each announcement in the claim against the run's best card for it (facts kept, none invented,
@@ -19,8 +20,9 @@ from __future__ import annotations
 
 import json
 import re
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from bench import prices, timings
 
@@ -29,13 +31,15 @@ PEAK_DBFS, PEAK_TOL = -6.0, 0.3
 
 FACT_RE = re.compile(
     r"https?://\S+|\b[\w.-]+\.(?:com|org|net|io|ly|gg|me)/\S*|\b\d{1,2}:\d{2}\b|\b\d+(?:st|nd|rd|th)?\b|"
-    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|"
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+    r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|"
     r"\b(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*day\b", re.IGNORECASE)
 
 
 def facts(text: str) -> set[str]:
     out = set()
-    for m in FACT_RE.findall(text.lower()):
+    text = re.sub(r"(?<=\w) slash (?=\w)", "/", text.lower())
+    for m in FACT_RE.findall(text):
         m = re.sub(r"^https?://(?:www\.)?", "", m)
         m = re.sub(r"(st|nd|rd|th)$", "", m) if re.fullmatch(r"\d+(st|nd|rd|th)", m) else m
         out.add(m[:3] if m.isalpha() else m.rstrip(".,;"))
@@ -65,13 +69,55 @@ def _read(path: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text()) if path.is_file() else None
 
 
-def takes(segments: list[dict]) -> list[dict]:
-    """Source segments in aired order, back-to-back ones (same recording, out == next in) merged."""
+Quiet = Callable[[str, int, int], bool]
+MAX_JOIN_S = 2.0
+
+
+def _fps(fps: str | float) -> float:
+    return float(Fraction(fps)) if isinstance(fps, str) else float(fps)
+
+
+def quiet_gaps(speech: dict[str, list[tuple[float, float]]], fps: str | float) -> Quiet:
+    """Whether frames a..b of a recording are a short pause: at most MAX_JOIN_S, with no transcript line in it."""
+    rate = _fps(fps)
+
+    def quiet(rec: str, a: int, b: int) -> bool:
+        spans = speech.get(rec)
+        if not spans or not 0 < b - a <= MAX_JOIN_S * rate:
+            return False
+        return not any(s < b / rate and e > a / rate for s, e in spans)
+    return quiet
+
+
+def read_speech(job: Path, mapping: dict[str, str]) -> dict[str, list[tuple[float, float]]]:
+    """Transcript line spans in seconds from the run's analysis, keyed by the key's recording ids."""
+    out: dict[str, list[tuple[float, float]]] = {}
+    for run_id, key_id in mapping.items():
+        path = job / "show" / "analysis" / run_id / "transcript.txt"
+        if path.is_file():
+            out[key_id] = [(float(p[0]), float(p[1])) for p in (ln.split() for ln in path.read_text().splitlines())
+                           if len(p) >= 2 and _number(p[0]) and _number(p[1])]
+    return out
+
+
+def _number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def takes(segments: list[dict], quiet: Quiet | None = None) -> list[dict]:
+    """Source segments in aired order. Back-to-back ones (same recording, out == next in) are merged, and
+    with quiet given so are ones split only by a short pause, which is a pacing choice, not a different take."""
     out: list[dict] = []
     for s in segments:
         if s.get("kind") != "source":
             continue
-        if out and out[-1]["recording"] == s.get("recording") and out[-1]["out"] == s.get("in"):
+        last = out[-1] if out else None
+        if last and last["recording"] == s.get("recording") and (
+                last["out"] == s.get("in") or (quiet is not None and quiet(last["recording"], last["out"], s.get("in", 0)))):
             out[-1] = {**out[-1], "out": s["out"]}
         else:
             out.append({"recording": s.get("recording"), "in": s.get("in", 0), "out": s.get("out", 0)})
@@ -195,10 +241,13 @@ def score_run(run: Path, key: dict, claim: dict) -> dict[str, Any]:
         return {**row, "airable": False, "quality": 0, "cuts": 0, "cards": 0, "covers": 0, "flags": 0,
                 "problems": " | ".join(([] if status == "REVIEW" else [f"status {status}"]) + ["no edl.json"])}
     run_recs = (_read(job / "show" / "recordings.json") or {}).get("recordings") or []
-    edl = _renamed(edl, recording_map(run_recs, key.get("recordings") or []))
+    mapping = recording_map(run_recs, key.get("recordings") or [])
+    edl = _renamed(edl, mapping)
+    quiet = quiet_gaps(read_speech(job, mapping), key.get("fps") or 30)
     verify = _read(job / "show" / "check" / "verify.json") or {}
     problems = _problems(res, status, edl, key, verify, completed)
-    share, devs = cut_score(takes(edl.get("segments", [])), takes(key["segments"]), key["cut_tolerance_frames"])
+    share, devs = cut_score(takes(edl.get("segments", []), quiet), takes(key["segments"], quiet),
+                            key["cut_tolerance_frames"])
     brief = claim.get("brief") or {}
     cuts, cards = 40 * share, 40 * _cards(edl, list(brief.get("announcements") or []))
     covers, flags = _covers(edl, key, list(brief.get("anchors") or [])), _flags(completed)
