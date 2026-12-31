@@ -20,9 +20,10 @@ from editor.prompts import instruction
 
 # Pinned so a CLI update can't change them. The 2026-11-18 benchmark (17 model x effort setups on the 10-21 golden
 # show): gpt-6.2-sol medium aired in 10.5 min for about $1.39, against 19.8 min and $1.48 for gpt-6.1-sol low, with the
-# same quality. Higher efforts cost more with no gain.
+# same quality. Higher efforts cost more with no gain. Low since v0.3.0: prep.py and produce.py do the mechanical work,
+# and over the six dev shows low matched medium (94.1 against 93.6) in less time and for about $0.32 against $0.46.
 MODEL = "gpt-6.2-sol"
-EFFORT = "medium"
+EFFORT = "low"
 
 # What MODEL's requests would cost on the API, standard tier, USD per 1M tokens (developers.openai.com/api/docs/
 # pricing, checked for gpt-6.2-sol 2026-11-17). The edit runs on a ChatGPT plan, so this is an estimate to compare with Claude's, not a bill.
