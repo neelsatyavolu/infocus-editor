@@ -3,7 +3,7 @@ and frame-by-frame strips where each cover meets the old baked-in overlay's in a
 
     uv run --with pillow python check_render.py <show_dir> [render.mp4]
 Writes <show_dir>/check/: segments.jpg, covers_<id>.jpg, loudness.json; prints a loudness table.
-A segment's audio passes only when its true peak sits at the ceiling (-6.0 dBFS) within ±0.3 dB: under it is a
+A segment's audio passes only when its true peak sits at the ceiling (-6.0 dBFS) (-0.3, +0.6 dB: AAC overshoots): under it is a
 fail too (the producer's standard is -6 everywhere, packages and throws included).
 """
 import json
@@ -27,10 +27,11 @@ def loudness(video, a, b):
 
 
 PEAK_TOLERANCE = 0.3
+PEAK_OVER = 0.6                # ...above the target: AAC puts back up to 0.5 dB on a segment mastered to it exactly
 
 
 def peak_ok(peak, target=-6.0, tol=PEAK_TOLERANCE):
-    return peak is not None and abs(peak - target) <= tol + 1e-9
+    return peak is not None and -tol - 1e-9 <= peak - target <= max(tol, PEAK_OVER) + 1e-9
 
 
 def loudness_rows(video, layout, edl):

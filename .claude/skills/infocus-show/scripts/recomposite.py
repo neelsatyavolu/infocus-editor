@@ -36,7 +36,7 @@ from anchor_alpha import (CARD_INK, POSE_MIN, alpha_for, arm_mask, behind_table,
 from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, load_edl,  # noqa: E402
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
-from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead  # noqa: E402
+from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead, wears_green  # noqa: E402
 from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched, move_drop,  # noqa: E402
                   face_centres, fit, settle, share_transforms, spread_pairs)
 from virtual_set import SET_KEY, geometry, recorded_theme, set_image  # noqa: E402
@@ -340,7 +340,8 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     plate = set_image(cam, recorded, pkg) if recorded is not None else None
     found_boxes = [r for b in boxes for r in b]
     chin = float(np.median([r[1] + r[3] for r in found_boxes])) if found_boxes else H / 2
-    alphas = [green_alpha(f, vis, key) if green else alpha_for(f, vis, plate, cam, chin) for f, vis in zip(frames, mats)]
+    clothes = green and wears_green(frames, [green_alpha(f, vis, key) for f, vis in zip(frames, mats)])
+    alphas = [green_alpha(f, vis, key, clothes) if green else alpha_for(f, vis, plate, cam, chin) for f, vis in zip(frames, mats)]
     touch = edges_touched([np.maximum(vis, a) for vis, a in zip(mats, alphas)])
     geom = geometry(cam, theme)
     poses = [arm_poses(path, t + offset, 1)[0] for t in picks]
@@ -355,7 +356,7 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     heights = [r[3] for b in boxes if len(b) >= keep for r in sorted(b, key=lambda r: -r[2])[:keep]]
     wanted = geom["seats"]["h"] / float(np.median(heights)) if heights else None
     return {"id": seg["id"], "recording": recording_of(edl, seg)["id"], "cam": cam, "recorded_theme": recorded,
-            "green": green, "key": key, "pair": pair, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
+            "green": green, "key": key, "clothes": clothes, "pair": pair, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
             "found": sum(len(b) >= keep for b in boxes), "samples": len(idx), "wanted": wanted}
 
 
@@ -447,7 +448,7 @@ def render_chunk(job):
             y0, y1, x0, x1 = box
             crop = (slice(y0, y1), slice(x0, x1))
             if job["green"]:
-                a = green_alpha(f[crop], vis[crop], job["key"])
+                a = green_alpha(f[crop], vis[crop], job["key"], job["clothes"])
             else:
                 a = alpha_for(f[crop], vis[crop], plate[crop] if known else None, cam, job["chin"], origin=(y0, x0),
                               tex=tex[crop] if known else None)
@@ -460,7 +461,7 @@ def render_chunk(job):
                 edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
                 a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
             if job["green"]:
-                fg = despill(f[crop], a).astype(np.float32) * a[..., None]
+                fg = despill(f[crop], a, job["clothes"]).astype(np.float32) * a[..., None]
             else:
                 fg = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
             sp = job.get("split")
@@ -545,7 +546,7 @@ def take_jobs(edl, show_dir, seg, entry, theme, pkg, workers, tmp):
     for i, (first, count) in enumerate(chunks(n, workers)):
         jobs.append({"path": path, "fps": fps_value(edl["fps"]), "rate": edl["fps"], "first": start + first,
                      "count": count, "cam": cam, "keep": 2 if cam == "M" else 1, "recorded": entry["recorded_theme"],
-                     "green": entry.get("green", False), "key": entry.get("key"),
+                     "green": entry.get("green", False), "key": entry.get("key"), "clothes": entry.get("clothes", True),
                      "theme": theme, "pkg": pkg, "s": entry["s"], "tx": entry["tx"], "ty": entry["ty"],
                      "split": entry.get("split"), "chin": entry["chin"], "desk_lip": geometry(cam, theme)["desk_lip"],
                      "desk_back": geometry(cam, theme)["desk_back"], "card": card,

@@ -292,3 +292,21 @@ def test_a_tall_hat_near_the_top_of_the_frame_is_still_an_anchor():
     assert green_camera(f) == "M"
     f[0:12, 262:425] = (90, 90, 90)                            # this one runs off the top: a light, not an anchor
     assert green_camera(f) == "R"
+
+
+def test_spill_on_a_hand_goes_and_a_logo_stays_when_nobody_wears_green():
+    """12-09-2026: the rule that keeps green clothes green also kept the tablecloth's light on a hand."""
+    from green_screen import despill, wears_green
+    f = np.full((600, 900, 3), 190, np.uint8)
+    a = np.zeros((600, 900), np.float32)
+    a[50:550, 50:850] = 1.0
+    green = (45, 120, 60)
+    f[535:550, 300:400] = green                                # light from the tablecloth on the hand's rim
+    f[200:400, 700:718] = green                                # the screen between an arm and the body
+    f[250:300, 300:380] = green                                # a logo
+    assert not wears_green([f], [a])
+    out = despill(f, a, clothes=False)
+    assert out[545, 350, 1] <= 53 and out[300, 709, 1] <= 53 and out[275, 340, 1] == 120
+    f[100:400, 100:400] = green
+    assert wears_green([f], [a])
+    np.testing.assert_array_equal(despill(f, a)[150:350, 150:350], f[150:350, 150:350])

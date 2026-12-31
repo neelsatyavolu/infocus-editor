@@ -167,14 +167,17 @@ def dark_cloth(frame, rel):
     return 1 - np.clip((g - lo) / (hi - lo), 0, 1)
 
 
-def green_alpha(frame, vis, key=None):
+def green_alpha(frame, vis, key=None, clothes=True):
     """Anchor alpha (0..1) on a green-screen frame. The key decides the edge (hair, fingers, soft focus); Vision's
     matte `vis` (0..1) decides who is kept (anchors, not crew or clutter beside the screen), and deep inside it the
     anchor stays where the key would eat dark green clothes, but not where the picture is plainly the key (between
     the arms, the tablecloth). The edge is then snapped to the picture. `key` is the take's key_lead (else this
-    frame's)."""
+    frame's); `clothes` is whether anyone wears green (wears_green): when nobody does, dark green inside an anchor is
+    the key in shadow (between an arm and the body), not cloth."""
     rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
-    rel = np.maximum(rel * (1 - dark_cloth(frame, rel) * ((vis > 0.5) & (rel < KEY_HI))), shadow(frame, vis))
+    if clothes:
+        rel = rel * (1 - dark_cloth(frame, rel) * ((vis > 0.5) & (rel < KEY_HI)))
+    rel = np.maximum(rel, shadow(frame, vis))
     a_key = 1 - np.clip((rel - KEY_LO) / (KEY_HI - KEY_LO), 0, 1)
     near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8)),
                       attached(rel, vis))
@@ -187,25 +190,47 @@ def green_alpha(frame, vis, key=None):
     return np.clip(guided(frame, a, r=EDGE_R, eps=EDGE_EPS), 0, 1).astype(np.float32)
 
 
+GREEN_CLOTHES = 0.03           # share of the solid anchors from which somebody is wearing green
+RIM_PX = 81                    # how far in from an anchor's outline green is spill when nobody wears green
+PATCH_PX = 31                  # ...and how thick a green patch has to be to be somebody's
 CLOTH_CHROMA = (0.32, 0.4)     # green's rise over red and blue's mean, per unit of brightness: spill on a white shirt
 CLOTH_LUMA = (30, 45)          # or skin is under 0.3, a green knit 0.43 to 0.87 (12-11-2026); and clothes are
                                # brighter than spill-lit dark hair
 
 
-def despill(frame, a):
+def cloth_green(frame):
+    """0..1 per pixel: far greener than spill makes anything, and not dark: clothes that are green themselves."""
+    f = frame.astype(np.float32)
+    luma = f.mean(axis=2)
+    chroma = (f[..., 1] - (f[..., 0] + f[..., 2]) / 2) / np.maximum(luma, 1.0)
+    return (np.clip((chroma - CLOTH_CHROMA[0]) / (CLOTH_CHROMA[1] - CLOTH_CHROMA[0]), 0, 1)
+            * np.clip((luma - CLOTH_LUMA[0]) / (CLOTH_LUMA[1] - CLOTH_LUMA[0]), 0, 1))
+
+
+def wears_green(frames, alphas):
+    """Whether an anchor in these frames wears green: enough of the solid anchors is cloth_green. Spill on hands and
+    sleeves is at most 1.1% of them, a green sweater on one of two anchors 5.5% (12-04 to 12-11-2026)."""
+    shares = [float(((cloth_green(f) > 0.5) & (a >= 0.98)).sum()) / max(1, int((a >= 0.98).sum()))
+              for f, a in zip(frames, alphas)]
+    return bool(shares) and float(np.median(shares)) >= GREEN_CLOTHES
+
+
+def despill(frame, a, clothes=True):
     """The frame with green spill pulled out of the whole anchor: green no higher than the average of red and blue
     (the brighter of them would leave a teal edge on a navy shirt). The green screen and tablecloth bounce light onto
     hands, forearms and the underside of hair, not just the edge. Skin, hair, greys and dark clothes (green at or
     below that average) are untouched. Clothes that are green themselves (far greener than spill makes anything, and
-    not dark) keep their colour inside the anchor; at its soft edge they're despilled like the rest."""
+    not dark) keep their colour inside the anchor; at its soft edge they're despilled like the rest. When nobody
+    wears green (`clothes`), only a patch well inside the anchor keeps it (a logo on a shirt): green at the rim of a
+    hand or sleeve is the tablecloth's light, and a thin sliver is the screen seen between an arm and the body."""
     out = frame.copy()
     f = frame.astype(np.float32)
     g, rb = f[..., 1], (f[..., 0] + f[..., 2]) / 2
-    luma = f.mean(axis=2)
-    chroma = (g - rb) / np.maximum(luma, 1.0)
-    keep = (np.clip((chroma - CLOTH_CHROMA[0]) / (CLOTH_CHROMA[1] - CLOTH_CHROMA[0]), 0, 1)
-            * np.clip((luma - CLOTH_LUMA[0]) / (CLOTH_LUMA[1] - CLOTH_LUMA[0]), 0, 1))
-    keep = cv2.GaussianBlur(keep.astype(np.float32), (5, 5), 0) * (a >= 0.98)
+    solid, green = (a >= 0.98).astype(np.uint8), cloth_green(frame).astype(np.float32)
+    if not clothes:
+        solid = cv2.erode(solid, np.ones((RIM_PX, RIM_PX), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=1)
+        green = cv2.morphologyEx(green, cv2.MORPH_OPEN, np.ones((PATCH_PX, PATCH_PX), np.uint8))
+    keep = cv2.GaussianBlur(green, (5, 5), 0) * solid
     pulled = np.minimum(g, np.floor(rb))
     out[..., 1] = np.where(a > 0.01, np.round(pulled + keep * (g - pulled)), g).astype(out.dtype)
     return out
