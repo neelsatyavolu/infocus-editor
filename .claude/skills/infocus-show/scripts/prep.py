@@ -129,10 +129,10 @@ def prep(job, run=run_script, green=is_green_show):
             return ""
         return Path(log).read_text(errors="replace").strip()
 
-    def analyses():                                       # one after another: they share the GPU and whisper
-        for rec in recs:
-            if not (show / "analysis" / rec["id"] / REPORTS[rec["kind"]][1]).exists():
-                step(analyze_command(brief, rec), f"analyze-{rec['id']}")
+    def analyses():                                       # two at a time: they share the GPU and whisper
+        todo = [rec for rec in recs if not (show / "analysis" / rec["id"] / REPORTS[rec["kind"]][1]).exists()]
+        with ThreadPoolExecutor(2) as pair:
+            list(pair.map(lambda rec: step(analyze_command(brief, rec), f"analyze-{rec['id']}"), todo))
 
     def media():
         if not brief.get("submissions"):
