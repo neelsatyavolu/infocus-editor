@@ -268,6 +268,20 @@ def cmd_timings(args: argparse.Namespace) -> None:
     print(f"{len(rows)} bundles -> {corpus_root() / 'timings.csv'}")
 
 
+def cmd_replay(args: argparse.Namespace) -> None:
+    import subprocess
+    from bench import package, replay
+    script = Path(__file__).resolve().parents[1] / ".claude/skills/infocus-show/scripts/announcement_media.py"
+
+    def stand_in(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([sys.executable, str(script), "make", replay.STAND_IN, str(path)], check=True)
+
+    out = args.out or corpus_root() / "runs" / "replay"
+    for date in args.shows.split(","):
+        print(replay.rebuild(corpus_root() / date, out, package.default(), stand_in))
+
+
 def cmd_summary(args: argparse.Namespace) -> None:
     from bench import summary
     print(summary.write(corpus_root()))
@@ -293,6 +307,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("review", help="contact sheets for checking hand keys by eye").set_defaults(func=cmd_review)
     sub.add_parser("summary", help="write SUMMARY.md").set_defaults(func=cmd_summary)
     sub.add_parser("timings", help="stage times and tokens from every debug bundle").set_defaults(func=cmd_timings)
+    rl = sub.add_parser("replay", help="rebuild finished jobs so the pipeline scripts can run with no agent")
+    rl.add_argument("--shows", required=True, help="comma-separated dates")
+    rl.add_argument("--out", type=Path)
+    rl.set_defaults(func=cmd_replay)
     sub.add_parser("claims", help="rebuild each show's first-edit claim for the bench").set_defaults(func=cmd_claims)
     rp = sub.add_parser("run", help="run the editor on corpus shows (counts against the run budget)")
     rp.add_argument("--set", required=True, help="name of the run set, e.g. baseline")

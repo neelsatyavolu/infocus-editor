@@ -40,6 +40,7 @@ from common import (H, SCREENS, W, card_file, expand, foreground_file, fps_value
 
 SR = 48000
 VIDEO_BITRATE = "30M"          # about what the old H.264 Master preset produced for a 1080p59.94 show
+VT_TRIES = 2
 OVERLAY_FPS = "30000/1001"
 
 
@@ -216,13 +217,14 @@ def video_frames(path):
 
 
 def encode(inputs, graph, wav, output, rate, total):
-    """Render with VideoToolbox, then libx264 if VideoToolbox is missing, errors, or drops frames (it does that
-    silently when the hardware encoder is busy). The result always has exactly `total` frames."""
+    """Render with VideoToolbox (tried VT_TRIES times), then libx264 if VideoToolbox is missing, errors, or drops
+    frames (it does that silently when the hardware encoder is busy, so a second try usually works, and libx264 takes
+    ten times as long). The result always has exactly `total` frames."""
     video_codecs = []
     if encoders():
         # no -maxrate: VideoToolbox drops frames to honour a data-rate limit
-        video_codecs.append(["-c:v", "h264_videotoolbox", "-b:v", VIDEO_BITRATE, "-profile:v", "high",
-                             "-allow_sw", "0"])
+        video_codecs += [["-c:v", "h264_videotoolbox", "-b:v", VIDEO_BITRATE, "-profile:v", "high",
+                          "-allow_sw", "0"]] * VT_TRIES
     video_codecs.append(["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-profile:v", "high"])
     tmp = output + ".part.mp4"
     last_error = ""

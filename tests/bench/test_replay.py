@@ -1,0 +1,58 @@
+import io
+import json
+import tarfile
+from pathlib import Path
+
+from bench.replay import newest_bundle, rebuild, relocate
+
+
+def bundle(path: Path, files: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as t:
+        for name, value in files.items():
+            data = json.dumps(value).encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+
+def corpus_show(tmp_path: Path) -> Path:
+    show = tmp_path / "corpus" / "2026-01-02"
+    for rel in ("recordings/Center.mov", "recordings/Left.mov", "packages/01-x.mp4", "bench/claim.json"):
+        (show / rel).parent.mkdir(parents=True, exist_ok=True)
+        (show / rel).write_bytes(b"x")
+    (show / "bench/claim.json").write_text(json.dumps(
+        {"brief": {"sources": [{"path": "Shows/Left.mov"}, {"path": "Shows/Center.mov"}]}}))
+    old = "/Users/other/jobs/j1"
+    bundle(show / "debug" / "j1-v1-zz.tar.gz", {
+        "brief.json": {"showDir": f"{old}/show", "packageDir": "/Users/other/package", "output": f"{old}/out/v1.mp4"},
+        "show/edl.json": {"package": "/Users/other/package", "segments": [
+            {"id": "a", "kind": "source", "card": {"image": f"{old}/show/analysis/media/q.png"}}],
+            "recordings": [{"files": [{"path": f"{old}/src/01.mov"}]}],
+            "overlays": [{"id": "gone", "file": f"{old}/show/Graphics/fixes/f.mov"}, {"id": "kept", "render": {}}]},
+        "show/layout.json": {"x": 1}, "show/check/verify.json": {"pass": True}})
+    return show
+
+
+def test_a_replay_job_points_at_this_macs_files(tmp_path):
+    made = []
+    job = rebuild(corpus_show(tmp_path), tmp_path / "out", tmp_path / "pkg", made.append)
+    edl = json.loads((job / "show/edl.json").read_text())
+    assert edl["package"] == str(tmp_path / "pkg")
+    first = Path(edl["recordings"][0]["files"][0]["path"])
+    assert first == job / "src/01.mov" and first.resolve().name == "Left.mov"       # numbered in the claim's order
+    assert (job / "packages/01-x.mp4").exists()
+    assert made == [job / "show/analysis/media/q.png"]
+    assert [o["id"] for o in edl["overlays"]] == ["kept"]
+    assert not (job / "show/layout.json").exists() and not (job / "show/check").exists()   # outputs are made again
+
+
+def test_the_newest_bundle_is_picked_by_its_time_not_its_name(tmp_path):
+    for name in ("b-v1-a0.tar.gz", "a-v10-b0.tar.gz", "a-v9-zz.tar.gz"):
+        (tmp_path / "debug").mkdir(exist_ok=True)
+        (tmp_path / "debug" / name).touch()
+    assert newest_bundle(tmp_path).name == "a-v9-zz.tar.gz"
+
+
+def test_relocate_only_swaps_whole_path_prefixes():
+    assert relocate({"a": ["/x/job/s", "/x/job2/s"]}, [("/x/job", "/y")]) == {"a": ["/y/s", "/x/job2/s"]}

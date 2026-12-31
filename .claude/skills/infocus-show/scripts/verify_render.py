@@ -27,6 +27,9 @@ Rules (frames are render frames for 1, source frames for 2-4):
  10 av_sync          multicam: on every camera, the render's sound lines up with that feed's own sound within
                      1 frame (cross-checks the sync offsets in edl "cameras")
  11 recording_range  every take lies inside its recording (a take never spans two recordings)
+ 12 set              re-composited shows: every take is on the show's set
+ 13 cut_in_speech    no take starts or ends while somebody is talking (a camera change that carries straight on is
+                     not a cut in the sound)
 """
 import json
 import os
@@ -44,8 +47,9 @@ from common import (FOLLOW_BOX, H, NAMEBAR_BAND, W, expand, fps_value, is_fixup,
                     picked_intro, recordings, seek_args, segment_source, stale_takes, THEMES, theme_name)
 
 RULES = {1: "switcher_frames", 2: "cover_span", 3: "cover_shape", 4: "uncovered", 5: "intro_outro", 6: "audio",
-         7: "basics", 8: "side_set", 9: "shot_length", 10: "av_sync", 11: "recording_range", 12: "set"}
+         7: "basics", 8: "side_set", 9: "shot_length", 10: "av_sync", 11: "recording_range", 12: "set", 13: "cut_in_speech"}
 MIN_SHOT_S = 1.5
+CUT_SPEECH_TOL_S = 0.12   # rule 13: how far inside a speech run a cut may land (the runs are measured in 0.05 s steps)
 SIDE_SHARE = 0.9     # rule 8: share of a take's frames that must show its side set
 SYNC_SR = 8000       # rule 10 analysis rate
 SYNC_SEARCH = 6      # rule 10: frames searched either way
@@ -315,6 +319,48 @@ def rule_recording_range(edl):
 
 
 # ---------- rules 2 and 3 ----------
+
+def speech_seconds(show_dir, edl, rid):
+    """[(start, end)] in seconds of the recording's speech runs from its analysis; [] when it was never analyzed."""
+    adir = os.path.join(show_dir, "analysis", rid)
+    paths = [os.path.join(adir, "analysis.json"), os.path.join(adir, "multicam.json")]
+    if not edl.get("recordings"):
+        paths.append(os.path.join(show_dir, "analysis", "analysis.json"))
+    path = next((p for p in paths if os.path.exists(p)), None)
+    if not path:
+        return []
+    with open(path) as f:
+        analysis = json.load(f)
+    if analysis.get("speech_runs_s"):
+        return [tuple(r) for r in analysis["speech_runs_s"]]
+    fps = fps_value(edl["fps"])
+    return [(r["start"] / fps, r["end"] / fps) for r in analysis.get("speech", [])]
+
+
+def rule_cut_in_speech(edl, show_dir):
+    """Rule 13. Neighbouring takes that carry straight on (one's out is the next one's in, same recording) are one
+    piece of sound, so the join between them isn't checked."""
+    fps, spoken, out, segs = fps_value(edl["fps"]), {}, [], edl["segments"]
+    for i, seg in enumerate(segs):
+        if seg["kind"] != "source":
+            continue
+        rid = recording_of(edl, seg)["id"]
+        if rid not in spoken:
+            spoken[rid] = speech_seconds(show_dir, edl, rid)
+        for side, other, theirs in (("in", segs[i - 1] if i else None, "out"),
+                                    ("out", segs[i + 1] if i + 1 < len(segs) else None, "in")):
+            if (other and other["kind"] == "source" and recording_of(edl, other)["id"] == rid
+                    and other[theirs] == seg[side]):
+                continue
+            t = seg[side] / fps
+            run = next(((a, b) for a, b in spoken[rid] if min(t - a, b - t) > CUT_SPEECH_TOL_S), None)
+            if run:
+                out.append(fail(13, f"{seg['id']}'s {side} point (f{seg[side]}, {t:.2f} s) is {min(t - run[0], run[1] - t):.2f} s "
+                                    f"inside speech that runs {run[0]:.2f}-{run[1]:.2f} s: move it to the silence before "
+                                    f"f{round(run[0] * fps)} or after f{round(run[1] * fps)}",
+                                segment=seg["id"], frames=[seg[side], seg[side]]))
+    return out
+
 
 def alpha_boxes(path):
     """Per frame of a cover clip: the bounding box (x0, y0, x1, y1) of its drawn pixels, or None; and whether every
@@ -698,6 +744,8 @@ def verify(show_dir, render=None, only=None):
         failures += rule_recording_range(edl)
     if 12 in want:
         failures += rule_set(show_dir, edl)
+    if 13 in want:
+        failures += rule_cut_in_speech(edl, show_dir)
     failures.sort(key=lambda f: f["ruleNumber"])
     return {"pass": not failures, "render": render, "failures": failures, "loudness": rows, "notes": notes}
 
