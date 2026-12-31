@@ -36,6 +36,7 @@ from anchor_alpha import (CARD_INK, POSE_MIN, alpha_for, arm_mask, behind_table,
 from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, load_edl,  # noqa: E402
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
+import set_key  # noqa: E402
 from green_key import cut_out  # noqa: E402
 from green_screen import ROI_PAD as GREEN_ROI_PAD, green_alpha, is_green_take, key_lead, wears_green  # noqa: E402
 from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched, move_drop,  # noqa: E402
@@ -454,11 +455,18 @@ def render_chunk(job):
             y0, y1, x0, x1 = box
             crop = (slice(y0, y1), slice(x0, x1))
             if job["green"]:
-                share, whole = cut_out(f[crop], vis[crop], job["key"], job["clothes"])
-                a = whole
+                share, a = cut_out(f[crop], vis[crop], job["key"], job["clothes"])
             else:
                 a = alpha_for(f[crop], vis[crop], plate[crop] if known else None, cam, job["chin"], origin=(y0, x0),
                               tex=tex[crop] if known else None)
+                share = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
+                up = np.clip((job["chin"] + 80 - np.arange(y0, y1, dtype=np.float32)) / 80, 0, 1)[:, None]
+                sky = set_key.cut_out(f[crop], a, vis[crop], behind[crop], up) if known else None
+                if sky is not None:                                 # hair filmed against the window
+                    w = sky[2]
+                    share = share * (1 - w[..., None]) + sky[0] * w[..., None]
+                    a = a * (1 - w) + sky[1] * w
+            whole = a
             a, area = cut_and_measure(a, [(bx0 - x0, by0 - y0, bx1 - x0, by1 - y0) for bx0, by0, bx1, by1 in olds])
             # The table top goes in front: under its back edge (where it lands once moved) only arms and hands stay.
             # On a green screen the real table already hides the body: what's below it is on the table top, and the
@@ -467,10 +475,7 @@ def render_chunk(job):
                 xs = np.arange(x0, x1, dtype=np.float32)
                 edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
                 a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
-            if job["green"]:
-                fg = share * (a / np.maximum(whole, 1e-4))[..., None]          # less wherever cut_and_measure cut
-            else:
-                fg = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
+            fg = share * (a / np.maximum(whole, 1e-4))[..., None]              # less wherever the alpha was cut since
             sp = job.get("split")
             mv = moving_mask(people, a.shape, (y0, x0), sp) if sp else None
             layers = [(fg, a, 0.0, 0.0)] if mv is None else [

@@ -13,6 +13,7 @@ from common import SCREENS
 H, W = 1080, 1920
 CARD_INK = (15, 17, 15)                       # announcement card background (#0F110F)
 BOX_PAD = 30                                  # old plates can sit a little outside their analysis zone
+GAP_PX = 25                                   # gaps in the anchor up to this wide are the set's colour, not the set
 ROI_PAD = 48                                  # px around Vision's matte where the anchor's edge and hair can reach
 
 
@@ -60,6 +61,10 @@ def alpha_for(frame, vis, plate, cam, chin, origin=(0, 0), tex=None):
     hh, ww = vis.shape
     person = np.clip((guided(frame, vis) - 0.35) / 0.3, 0, 1)
     differs = np.clip((d - 4 - 0.3 * tex) / 8, 0, 1)
+    # Skin the colour of the desk's trim is not a hole in a hand: small gaps in what differs are filled, where Vision
+    # sees the anchor (10-30-2026).
+    differs = np.maximum(differs, cv2.morphologyEx(differs, cv2.MORPH_CLOSE, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (GAP_PX, GAP_PX))) * (vis > 0.5))
     inner = cv2.GaussianBlur(cv2.erode((vis > 0.5).astype(np.uint8), np.ones((25, 25), np.uint8))
                              .astype(np.float32), (9, 9), 0)        # deep inside, a shirt may match the set: keep
     a = person * np.maximum(inner, differs)
