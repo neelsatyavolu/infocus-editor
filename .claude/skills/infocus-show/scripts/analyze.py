@@ -352,6 +352,17 @@ def join_chunks(before, after, start, overlap):
     return joined + after[lb + 1:]
 
 
+def srt_lines(path, offset=0.0):
+    """[(start, end, text)] in seconds from a whisper .srt; [] when it wrote none."""
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        found = re.findall(r"(\d\d:\d\d:\d\d,\d+) --> (\d\d:\d\d:\d\d,\d+)\n(.*)", f.read())
+    def seconds(x):
+        return round(offset + sum(float(v) * m for v, m in zip(x.replace(",", ".").split(":"), (3600, 60, 1))), 2)
+    return [(seconds(a), seconds(b), w.strip()) for a, b, w in found if w.strip()]
+
+
 def transcribe(wav, adir, total_s, chunk=120, overlap=4):
     segs = []
     t = 0.0
@@ -361,12 +372,7 @@ def transcribe(wav, adir, total_s, chunk=120, overlap=4):
         stem = os.path.join(adir, "chunk")
         subprocess.run(["whisper-cli", "-m", WHISPER_MODEL, "-f", part, "-l", "en", "-ml", "60", "-sow", "-osrt",
                         "-of", stem, "-np"], capture_output=True)
-        txt = open(stem + ".srt").read() if os.path.exists(stem + ".srt") else ""
-        lines = []
-        for a, b, w in re.findall(r"(\d\d:\d\d:\d\d,\d+) --> (\d\d:\d\d:\d\d,\d+)\n(.*)", txt):
-            s0, s1 = (t + sum(float(v) * m for v, m in zip(x.replace(",", ".").split(":"), (3600, 60, 1))) for x in (a, b))
-            if w.strip():
-                lines.append((round(s0, 2), round(s1, 2), w.strip()))
+        lines = srt_lines(stem + ".srt", t)
         segs = join_chunks(segs, lines, t, overlap) if t else lines
         t += chunk
     for f in ("chunk.wav", "chunk.srt"):

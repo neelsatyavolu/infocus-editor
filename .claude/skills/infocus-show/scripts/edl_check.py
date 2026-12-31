@@ -8,6 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import relisten  # noqa: E402
 from common import SCREENS, expand, load_edl, recording_of, recordings, segment_source  # noqa: E402
 from verify_render import (load_analysis, recording_view, rule_cut_in_speech, rule_intro_outro,  # noqa: E402
                            rule_recording_range, rule_shot_length, rule_switcher_regions, source_segments)
@@ -128,7 +129,8 @@ def check(show_dir, anyway=False):
     must = overlays(edl) + rule_recording_range(edl)
     if anyway:
         return must
-    return must + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
+    return (must + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
+            + [problem(p, "heard") for p in relisten.check(edl, show_dir)])
 
 
 def main(argv):
