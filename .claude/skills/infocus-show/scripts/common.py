@@ -1,5 +1,6 @@
 """Shared paths, constants and EDL helpers for the InFocus show scripts (stdlib only)."""
 import datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -255,6 +256,10 @@ def take_signature(show_dir, edl, seg):
               and o["covers"][0] < seg["out"] and o["covers"][1] >= seg["in"]]
     sig = {"recording": rid, "cam": seg.get("cam"), "in": seg["in"], "out": seg["out"], "card": seg.get("card"),
            "covers": covers, "theme": theme_name(edl)}
+    image = (seg.get("card") or {}).get("image")
+    if image and os.path.isfile(expand(image, edl)):                 # its content: a QR code made again keeps its name
+        with open(expand(image, edl), "rb") as f:
+            sig["image"] = hashlib.sha256(f.read()).hexdigest()[:16]
     if seg.get("seat"):                                              # only when set, so older plans still match
         sig["seat"] = seg["seat"]
     return json.loads(json.dumps(sig))

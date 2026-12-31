@@ -160,7 +160,7 @@ def feed_loudness(cams, a, b, fps):
                               "-i", cams[k]["path"], "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"],
                              capture_output=True).stdout
         x = np.frombuffer(raw, np.float32)
-        out[k] = round(float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)), 1) if len(x) else None
+        out[k] = round(float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)), 1) if len(x) and np.abs(x).max() >= 0.001 else None  # dead mic
     return out
 
 
@@ -227,6 +227,12 @@ def speech_row(cams, segs, fps, a_s, b_s, a, b):
     return {"start": a, "end": b, "said": said, "mouth": mouths, "loudness": loud, "reader": side, "why": why}
 
 
+def heard_file(rec, cams):
+    """The file to listen to: M, or the one a recording with a dead M mic names (a camera or the program feed)."""
+    f = next((f for f in rec["files"] if f["role"] == rec.get("sound")), None)
+    return {"path": f["path"], "offsetFrames": int(f.get("offsetFrames", 0))} if f else cams["M"]
+
+
 def main(argv):
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -242,7 +248,7 @@ def main(argv):
     print(f"recording {rid}: {n} frames ({n / fps:.1f} s), cameras {', '.join(cams)}", flush=True)
     package = os.environ.get("INFOCUS_PACKAGE")
     with ThreadPoolExecutor(1) as pool:                      # whisper runs on the GPU while the CPU reads the picture
-        heard = pool.submit(listen, cams.get(rec.get("sound"), cams["M"]), n, fps, adir)
+        heard = pool.submit(listen, heard_file(rec, cams), n, fps, adir)
         st, sheet_rows = scan(cams, n, fps, package)
         feeds = feed_runs(st, fps)
         save_sheets(sheet_rows, fps, os.path.join(adir, "sheets"))

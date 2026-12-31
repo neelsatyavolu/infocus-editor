@@ -293,7 +293,8 @@ def speech_runs(wav):
     hop = sr // 20
     e = np.array([np.sqrt(np.mean(x[i:i + hop] ** 2)) for i in range(0, len(x) - hop, hop)])
     db = 20 * np.log10(e + 1e-9)
-    thr = np.percentile(db, 10) + 14
+    room = db[db > -90]                                      # muted stretches are digital silence, not the room's noise
+    thr = np.percentile(room if len(room) else db, 10) + 14
     runs = []
     for a, b in windows(db > thr, min_len=3, max_gap=6):
         runs.append((round(a / 20, 2), round((b + 1) / 20, 2)))

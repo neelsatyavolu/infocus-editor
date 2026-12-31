@@ -106,7 +106,7 @@ Shows are shot live with restarts, sometimes in several recordings. For each seg
 - Keep the **last complete, clean read**. Crew chatter ("start from the top", "are they recording") and stumbles mark where restarts begin. When two reads are equally good, use the later one.
 - **In point:** about 0.4–0.6 s before the first word, once the anchor is settled and looking at the lens.
 - **Out point:** after the last word, before they relax or look away.
-- **Never cut inside speech:** both points land in the gaps between speech runs (`report.md`, `multicam.md`, or `speech_runs_s` in `analysis.json`). `produce.py` refuses a cut that doesn't. Two takes that carry straight on (one's `out` is the next one's `in`) are a camera change, not a cut, and can fall anywhere sensible.
+- **Never cut inside speech:** both points land in the gaps between speech runs (`report.md`, `multicam.md`, or `speech_runs_s` in `analysis.json`). `produce.py` refuses a cut that doesn't; when the recording leaves no clean gap (crew talking over the last word, a take that has to start at a flash), pick the least bad point, run it with `--anyway` and flag a `take` decision. Two takes that carry straight on (one's `out` is the next one's `in`) are a camera change, not a cut, and can fall anywhere sensible.
 - **Live runs:** keep consecutive announcements that ran live back to back as they aired, switcher cuts included. Split them into one segment per camera run, so each gets its own card and its own audio level.
 - **Drop:** operator mistakes such as full-screen card flashes, an early outro, or black. When words are spoken under a flash, don't cut them: hold a clean frame (see "When the switcher misfired").
 
@@ -252,7 +252,8 @@ It takes about 3–8 minutes. First it checks `edl.json` and stops in a second, 
 
 It ends with PASS or FAIL, each failure, the decisions the scripts recorded by themselves (quiet or clipped mics, re-composite notes) and the images to look at.
 - **Exit 1:** `edl.json` or the render failed a check (below). Fix `edl.json` and run it again.
-- **Exit 2:** a step crashed. It prints the end of that step's log (all in `check/logs/`). Fix the cause (usually a missing file) and run it again. If the same step crashes twice for no reason you can fix, finish with `needsReview: true` and say why.
+- **Exit 2:** a step crashed. It prints the end of that step's log (all in `check/logs/`). Fix the cause (usually a missing file) and run it again. If the same step crashes twice for no reason you can fix, finish (step 9): `--finish` reports the last render with `needsReview`, and says your change isn't in it. Add a flagged decision saying why. If there's no render at all, write `result.json` with `abort`.
+- **`--anyway`:** renders a cut list whose only mistakes are ones you can't fix (no silence to cut in, a shot that has to be short, an older edit's cut when you're only fixing a card). Its checks still fail for it, so the edit stops at review. Never use it to skip a mistake you could fix.
 
 **What the sound step does:** clipped recordings are declipped, room noise comes down, the anchors are brought within 3 dB of each other at −16 LUFS, packages are loudness-matched, and every segment peaks at exactly −6 dBFS (the producer's standard, packages and throws included). Leave `dialogue_lufs` at its default unless a house rule says otherwise.
 

@@ -265,6 +265,9 @@ def read_mono(path, start, seconds):
     return np.frombuffer(raw, np.float32)
 
 
+SILENT_PEAK = 0.001            # -60 dBFS, as editor/sync.py
+
+
 def sync_lag(a, b, max_lag):
     """Lag (samples) of b behind a by GCC-PHAT, searched within ±max_lag, and the peak's confidence."""
     n = min(len(a), len(b))
@@ -302,6 +305,8 @@ def rule_av_sync(render, edl, layout):
                 continue
             a = read_mono(render, rec[seg["id"]]["rec_in"] / fps, n / fps)
             b = read_mono(path, (seg["in"] + off) / fps, n / fps)
+            if len(b) and np.abs(b).max() < SILENT_PEAK:        # a dead mic: only its hiss, which matches nothing
+                continue
             lag, conf = sync_lag(a, b, int(SYNC_SEARCH * SYNC_SR / fps))
             if lag is not None and conf >= SYNC_MIN_CONF:
                 lags.append(lag / SYNC_SR * fps)
@@ -774,7 +779,8 @@ def main(argv):
         only = {int(n) for n in argv[argv.index("--only") + 1].split(",")}
     try:
         result = verify(show_dir, render, only)
-    except (FileNotFoundError, KeyError, RuntimeError, json.JSONDecodeError) as e:
+    except (FileNotFoundError, KeyError, RuntimeError, json.JSONDecodeError,
+            subprocess.CalledProcessError, cv2.error) as e:
         print(f"verify_render: can't run: {e}", file=sys.stderr)
         return 2
     os.makedirs(os.path.join(show_dir, "check"), exist_ok=True)

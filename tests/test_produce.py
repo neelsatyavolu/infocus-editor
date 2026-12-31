@@ -13,6 +13,13 @@ INTRO = "{PACKAGE}/03 Intro & Outro/InFocus Intro 2026.mp4"
 OUTRO = "{PACKAGE}/03 Intro & Outro/InFocus Outro 2026.mp4"
 
 
+@pytest.fixture(autouse=True)
+def own_environment(monkeypatch):
+    """The scripts set these for the steps they start; keep them out of the other tests."""
+    monkeypatch.setenv("INFOCUS_PACKAGE", "")
+    monkeypatch.setenv("INFOCUS_THEME", "")
+
+
 @pytest.fixture
 def job(tmp_path):
     pkg = tmp_path / "pkg"
@@ -196,3 +203,74 @@ def test_finish_flags_what_the_scripts_flagged(job):
     produce.finish(job, poster=1, reply="Changed it.", run=Fake(job))
     result = json.loads((job / "result.json").read_text())
     assert result["needsReview"] is True and result["reply"] == "Changed it."
+
+
+# ---- from the v0.3.0 review ----
+
+
+def edit(job, change):
+    path = job / "show/edl.json"
+    edl = json.loads(path.read_text())
+    change(edl)
+    path.write_text(json.dumps(edl))
+
+
+def names(fake):
+    return [n for n, _ in fake.calls]
+
+
+def test_a_cut_in_speech_stops_unless_told_to_go_on(job, monkeypatch):
+    monkeypatch.setattr(produce.edl_check, "rule_cut_in_speech", lambda edl, show: [produce.edl_check.problem("mid-word")])
+    fake = Fake(job)
+    assert produce.produce(job, fake) == 1 and not fake.calls
+    assert produce.produce(job, fake, anyway=True) == 0
+
+
+def test_a_crash_after_a_pass_cant_be_finished_as_a_pass(job):
+    assert produce.produce(job, Fake(job)) == 0
+    edit(job, lambda e: e["segments"][2]["card"].update(title="Chess Club"))
+    assert produce.produce(job, Fake(job, crash="render_graphics")) == 2
+    assert produce.finish(job, None, None, Fake(job), seconds=5) == 0
+    result = json.loads((job / "result.json").read_text())
+    assert result["needsReview"] and not result["checks"]["coversClean"]
+    assert "isn't in this video" in result["checks"]["failures"][0]["detail"]
+
+
+def test_a_refused_change_after_a_pass_cant_be_finished_as_a_pass(job):
+    assert produce.produce(job, Fake(job)) == 0
+    edit(job, lambda e: e["segments"][1].update(out=50))
+    assert produce.produce(job, Fake(job)) == 1
+    produce.finish(job, None, None, Fake(job), seconds=5)
+    assert json.loads((job / "result.json").read_text())["needsReview"]
+
+
+def test_a_verifier_that_crashes_isnt_the_last_verdict(job):
+    assert produce.produce(job, Fake(job)) == 0
+    assert produce.produce(job, Fake(job, crash="verify_render")) == 2
+
+
+def test_a_picture_made_again_under_the_same_name_remakes_its_card(job):
+    qr = job / "qr.png"
+    qr.write_bytes(b"wrong link")
+    edit(job, lambda e: e["segments"][2]["card"].update(image=str(qr)))
+    assert produce.produce(job, Fake(job)) == 0
+    qr.write_bytes(b"right link")
+    fake = Fake(job)
+    produce.produce(job, fake)
+    assert ("render_graphics", "club") in fake.calls and "build_ffmpeg" in names(fake)
+
+
+def test_going_back_after_a_step_died_remakes_what_it_was_writing(job):
+    assert produce.produce(job, Fake(job)) == 0
+    before = (job / "show/edl.json").read_text()
+    edit(job, lambda e: e["segments"][1].update(out=580))
+    produce.produce(job, Fake(job, crash="master_audio"))
+    (job / "show/edl.json").write_text(before)
+    fake = Fake(job)
+    assert produce.produce(job, fake) == 0 and "master_audio" in names(fake)
+
+
+def test_a_card_on_the_two_shot_is_refused(job):
+    edit(job, lambda e: e["segments"][1].update(card={"title": "Hello"}))
+    fake = Fake(job)
+    assert produce.produce(job, fake) == 1 and not fake.calls

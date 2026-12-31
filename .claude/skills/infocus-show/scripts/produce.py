@@ -8,10 +8,14 @@ poster candidates, in parallel where they can be.
 The first form reads show/edl.json and makes brief.output. It checks the cut list first and stops in a second when
 that has a mistake. Run it again after any change to edl.json: a step whose inputs are the same isn't repeated, and a
 step that was cut off is. It prints a line per step, then what failed and which images to look at.
+--anyway renders a cut list that breaks a rule it can still be rendered with (a cut in speech, a short shot); the
+render's checks fail for it and the edit stops at review.
 Exit 0 = the render passed every check, 1 = the cut list or the render failed one, 2 = a step crashed.
 
 The second form writes the poster and result.json from show/decisions.json, the checks and what the scripts flagged.
 """
+import contextlib
+import fcntl
 import functools
 import hashlib
 import json
@@ -74,6 +78,10 @@ class Steps:
     def done(self, key, sig, *outputs):
         return self.made.get(key) == sig and all(os.path.exists(o) for o in outputs)
 
+    def forget(self, *keys):
+        """Before a step overwrites its outputs: if it dies halfway, they count as made from nothing."""
+        self.remember({k: None for k in keys if k in self.made})
+
     def remember(self, sigs):
         with self.lock:
             self.made = {**self.made, **sigs}
@@ -104,7 +112,7 @@ def graphics(steps, edl):
     look = [package_dir(edl), theme_name(edl), edl["fps"]]
     want = {}
     for seg in card_segments(edl):
-        want[seg["id"]] = (signature("card", look, seg["card"], seg["out"] - seg["in"]), card_file(steps.show, seg))
+        want[seg["id"]] = (signature("card", look, seg["card"], image_version(edl, seg), seg["out"] - seg["in"]), card_file(steps.show, seg))
     for seg in edl["segments"]:
         if seg["kind"] == "placeholder":
             want[seg["id"]] = (signature("slate", look, seg), slate_file(steps.show, seg))
@@ -113,8 +121,15 @@ def graphics(steps, edl):
             want[o["id"]] = (signature("overlay", look, o["render"], o.get("fps")), overlay_file(steps.show, o, edl))
     todo = {i: sig for i, (sig, out) in want.items() if not steps.done(f"graphic {i}", sig, out)}
     if todo:
+        steps.forget(*(f"graphic {i}" for i in todo))
         steps.script("render_graphics.mjs", steps.show, "--only", ",".join(todo))
         steps.remember({f"graphic {i}": sig for i, sig in todo.items()})
+
+
+def image_version(edl, seg):
+    """The content of a card's picture: a QR code made again keeps its file name."""
+    image = seg["card"].get("image")
+    return hashlib.sha256(Path(expand(image, edl)).read_bytes()).hexdigest()[:16] if image else None
 
 
 def foregrounds(steps, edl, segs):
@@ -122,6 +137,7 @@ def foregrounds(steps, edl, segs):
         sig, out = signature("foreground", segment_source(edl, seg), seg["in"], seg["out"], seg["cam"]), \
             foreground_file(steps.show, seg)
         if not steps.done(f"foreground {seg['id']}", sig, out):
+            steps.forget(f"foreground {seg['id']}")
             steps.script("foreground.py", steps.show, "--only", seg["id"], label=f"foreground {seg['id']}")
             steps.remember({f"foreground {seg['id']}": sig})
     with ThreadPoolExecutor(FOREGROUNDS) as pool:
@@ -148,6 +164,7 @@ def audio(steps, edl):
               segment_audio(edl, s) if s["kind"] == "source" else None] for s in edl["segments"]]
     sig = signature("audio", parts, edl.get("audio"), edl["fps"], package_dir(edl))
     if not steps.done("audio", sig, steps.show / "Audio" / "levels.json"):
+        steps.forget("audio")
         steps.script("master_audio.py", steps.show)
         steps.remember({"audio": sig})
 
@@ -164,6 +181,7 @@ def build(steps, edl, brief):
     fixes = sorted((str(p), p.stat().st_mtime) for p in (steps.show / "Graphics" / "fixes").glob("*"))
     sig = signature("build", edl, brief["output"], made, plan.stat().st_mtime if plan.exists() else None, fixes)
     if not steps.done("build", sig, brief["output"], steps.show / "layout.json"):
+        steps.forget("build")
         steps.script("build_ffmpeg.py", steps.show, "--output", brief["output"], "--version", brief.get("version", 1))
         steps.remember({"build": sig})
 
@@ -235,16 +253,42 @@ def save(path, data):
 
 # ---------- the two commands ----------
 
-def produce(job, run=run_script):
-    job = Path(job)
-    brief = read(job / "brief.json")
+@contextlib.contextmanager
+def one_at_a_time(show):
+    """A shell that gave up waiting can leave the last run going: wait for it, then only do what it didn't."""
+    path = show / "check" / "produce.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another produce.py is still working on this show; waiting for it", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def produce(job, run=run_script, anyway=False):
+    brief = read(Path(job) / "brief.json")
+    with one_at_a_time(Path(brief["showDir"])):
+        return produce_show(Path(job), brief, run, anyway)
+
+
+def not_made(show, why):
+    """Leave a failing report, so finishing now can't hand over the last run's pass for a cut list that changed."""
+    save(show / "check" / "produce.json", {"pass": False, "loudness": [], "decisions": [], "view": [], "seconds": {}, "failures": [
+        {"rule": "produce", "ruleNumber": 0, "detail": f"the last change to the edit isn't in this video: {why}"[:MAX_DETAIL]}]})
+
+
+def produce_show(job, brief, run, anyway):
     show, started = Path(brief["showDir"]), time.monotonic()
-    problems = edl_check.check(str(show))
+    problems = edl_check.check(str(show), anyway)
     if problems:
         print("Fix edl.json first (nothing was rendered):")
         for p in problems:
             print(f"- {p['rule']}: {p['detail']}")
+        not_made(show, problems[0]["detail"])
         return 1
+    not_made(show, "the run was stopped")
     edl = load_edl(show)
     os.environ.update(INFOCUS_PACKAGE=package_dir(edl), INFOCUS_THEME=theme_name(edl))
     steps = Steps(show, run)
@@ -258,13 +302,18 @@ def produce(job, run=run_script):
         write_status(job, "render", "Rendering the episode")
         build(steps, edl, brief)
         write_status(job, "check", "Checking the render")
+        for old in (show / "check" / "verify.json", show / "check" / "poster" / "candidates.json"):
+            old.unlink(missing_ok=True)                      # a check that crashes must not leave the last render's result
         together(lambda: steps.script("check_render.py", show, brief["output"]),
                  lambda: steps.script("verify_render.py", show, "--render", brief["output"], ok=(0, 1)),
                  lambda: steps.script("poster_pick.py", show, brief["output"], show / "check" / "poster", ok=(0, 1)))
+        verdict = read(show / "check" / "verify.json")
+        if verdict is None:
+            raise StepFailed(f"verify_render crashed; see {show / 'check' / 'logs' / 'verify_render.log'}")
     except StepFailed as e:
         print(e)
+        not_made(show, str(e).splitlines()[0])
         return 2
-    verdict = read(show / "check" / "verify.json") or {"pass": False, "failures": [], "loudness": []}
     report = {"pass": bool(verdict["pass"]), "failures": verdict["failures"], "loudness": verdict["loudness"],
               "decisions": script_decisions(show, edl), "view": to_view(show, edl), "seconds": steps.seconds}
     save(show / "check" / "produce.json", report)
@@ -295,8 +344,9 @@ def finish(job, poster, reply, run=run_script, seconds=None):
     brief = read(job / "brief.json")
     show = Path(brief["showDir"])
     report = read(show / "check" / "produce.json")
-    if not report:
-        print("Run produce.py <job_dir> first: there is no finished render to report.")
+    if not report or not os.path.exists(brief["output"]):
+        print("There is no finished render to report. Run produce.py <job_dir>; if it can't make one, write result.json "
+              "yourself with abort set to the reason.")
         return 2
     if seconds is None:
         picks = read(show / "check" / "poster" / "candidates.json") or []
@@ -327,7 +377,7 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     if "--finish" not in argv:
-        return produce(argv[0])
+        return produce(argv[0], anyway="--anyway" in argv)
     at, number = option(argv, "--poster-at"), option(argv, "--poster")
     return finish(argv[0], int(number) if number else None, option(argv, "--reply"), seconds=float(at) if at else None)
 

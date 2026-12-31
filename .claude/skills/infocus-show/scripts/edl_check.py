@@ -45,6 +45,8 @@ def take(edl, seg):
         return [problem(f"{seg['id']}: no recording file at {path}")]
     if not 0 <= seg["in"] < seg["out"]:
         return [problem(f"{seg['id']}: out ({seg['out']}) must be after in ({seg['in']})")]
+    if seg.get("card") and seg.get("cam") not in SCREENS:
+        return [problem(f"{seg['id']} has a card but is on camera {seg.get('cam')}, which has no TV: use an L or R take, or no card")]
     if seg.get("cam") in SCREENS and not (seg.get("card") or {}).get("title"):
         return [problem(f"{seg['id']} is on the {seg['cam']} set but has no card: its TV would be empty")]
     image = (seg.get("card") or {}).get("image")
@@ -81,8 +83,9 @@ def switcher(edl, show_dir):
     return out
 
 
-def check(show_dir):
-    """Every problem found, worst first; the later rules only run on a cut list that holds together."""
+def check(show_dir, anyway=False):
+    """Every problem found, worst first; the later rules only run on a cut list that holds together. `anyway` leaves
+    out the ones a show can still be rendered with (verify_render.py will fail them, and the edit stops at review)."""
     try:
         edl = load_edl(show_dir)
     except FileNotFoundError:
@@ -92,8 +95,10 @@ def check(show_dir):
     found = structure(edl)
     if found:
         return found
-    return (overlays(edl) + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl)
-            + rule_recording_range(edl) + rule_cut_in_speech(edl, show_dir))
+    must = overlays(edl) + rule_recording_range(edl)
+    if anyway:
+        return must
+    return must + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
 
 
 def main(argv):

@@ -9,6 +9,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".claude/skills/inf
 import prep  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def own_environment(monkeypatch):
+    """The scripts set these for the steps they start; keep them out of the other tests."""
+    monkeypatch.setenv("INFOCUS_PACKAGE", "")
+    monkeypatch.setenv("INFOCUS_THEME", "")
+
+
 @pytest.fixture
 def job(tmp_path):
     pkg = tmp_path / "pkg"
