@@ -133,21 +133,6 @@ def test_soft_edge_is_partial():
     assert 0.1 < a[500, 950] < 0.9
 
 
-def test_despill_pulls_green_out_of_the_whole_anchor():
-    f = np.zeros((40, 40, 3), np.uint8)
-    f[...] = (150, 190, 140)                                    # a white shirt with green spill
-    a = np.zeros((40, 40), np.float32)
-    a[:, :20] = 1
-    a[:, 20] = 0.5
-    out = green_screen.despill(f, a)
-    assert out[20, 20, 1] == 145                                 # edge: green no higher than red and blue's mean
-    assert out[20, 0, 1] == 145                                  # middle too (the tablecloth's bounce on the hands)
-    assert out[20, 39, 1] == 190                                 # outside the anchor: untouched
-    assert f[20, 20, 1] == 190                                   # input untouched
-    skin = np.full((40, 40, 3), (200, 150, 130), np.uint8)
-    assert (green_screen.despill(skin, a) == skin).all()          # red above green: nothing to pull
-
-
 def test_classify_reads_green_frames_as_their_camera_only_when_asked():
     import analyze
     mid = np.full((270, 480, 3), (110, 95, 80), np.uint8)                   # stand-in for the empty Middle set
@@ -230,17 +215,6 @@ def test_green_tinted_hair_at_the_top_is_not_a_table_shadow():
     assert a[int(0.24 * H), 960] > 0.9
 
 
-def test_despill_leaves_green_clothes_green():
-    f = np.zeros((40, 40, 3), np.uint8)
-    f[:, :20] = SWEATER_DARK
-    f[:, 20:] = (150, 190, 140)                                 # a white shirt with green spill
-    a = np.ones((40, 40), np.float32)
-    out = green_screen.despill(f, a)
-    assert tuple(out[5, 5]) == SWEATER_DARK                     # a green sweater stays green
-    assert out[5, 30, 1] == 145                                 # spill is still pulled out
-
-
-
 def test_a_dark_green_sleeve_edge_stays_solid():
     # 12-11-2026: the outer edge of a dark green knit sleeve (green about 1.6x red and blue, far darker than the
     # screen) came out fuzzy over the set: the tablecloth-shadow test took it for shadow, and the key's soft ramp made
@@ -294,19 +268,12 @@ def test_a_tall_hat_near_the_top_of_the_frame_is_still_an_anchor():
     assert green_camera(f) == "R"
 
 
-def test_spill_on_a_hand_goes_and_a_logo_stays_when_nobody_wears_green():
-    """12-09-2026: the rule that keeps green clothes green also kept the tablecloth's light on a hand."""
-    from green_screen import despill, wears_green
+def test_green_light_and_a_logo_are_not_green_clothes():
+    from green_screen import wears_green
     f = np.full((600, 900, 3), 190, np.uint8)
     a = np.zeros((600, 900), np.float32)
     a[50:550, 50:850] = 1.0
-    green = (45, 120, 60)
-    f[535:550, 300:400] = green                                # light from the tablecloth on the hand's rim
-    f[200:400, 700:718] = green                                # the screen between an arm and the body
-    f[250:300, 300:380] = green                                # a logo
+    f[250:300, 300:380] = (45, 120, 60)                        # a logo
     assert not wears_green([f], [a])
-    out = despill(f, a, clothes=False)
-    assert out[545, 350, 1] <= 53 and out[300, 709, 1] <= 53 and out[275, 340, 1] == 120
-    f[100:400, 100:400] = green
+    f[100:400, 100:400] = (45, 120, 60)
     assert wears_green([f], [a])
-    np.testing.assert_array_equal(despill(f, a)[150:350, 150:350], f[150:350, 150:350])

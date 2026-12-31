@@ -5,8 +5,8 @@ front of a chroma-key green. There's no picture of the set in them at all, so th
 - is_green: whether a frame (or a take's background) is a green screen
 - green_camera: which camera a green frame is from, by where the people sit (two: M; one on the right: L, whose TV
   is on the left; one on the left: R)
-- green_alpha / despill: the anchors' alpha by chroma key, limited to the people Vision found, and the green spill
-  pulled out of their edges
+- green_alpha: the anchors' alpha by chroma key, limited to the people Vision found. It says where they are, for
+  seating them; the cut-out that's rendered is green_key.py's
 
 Tuned on the first real green-screen recording (InFocus Show 11-20-2026, three cameras at a green table): its key
 leads by about 50-60 and the tablecloth, lit brighter, by about 80.
@@ -191,8 +191,6 @@ def green_alpha(frame, vis, key=None, clothes=True):
 
 
 GREEN_CLOTHES = 0.03           # share of the solid anchors from which somebody is wearing green
-RIM_PX = 81                    # how far in from an anchor's outline green is spill when nobody wears green
-PATCH_PX = 31                  # ...and how thick a green patch has to be to be somebody's
 CLOTH_CHROMA = (0.32, 0.4)     # green's rise over red and blue's mean, per unit of brightness: spill on a white shirt
 CLOTH_LUMA = (30, 45)          # or skin is under 0.3, a green knit 0.43 to 0.87 (12-11-2026); and clothes are
                                # brighter than spill-lit dark hair
@@ -213,24 +211,3 @@ def wears_green(frames, alphas):
     shares = [float(((cloth_green(f) > 0.5) & (a >= 0.98)).sum()) / max(1, int((a >= 0.98).sum()))
               for f, a in zip(frames, alphas)]
     return bool(shares) and float(np.median(shares)) >= GREEN_CLOTHES
-
-
-def despill(frame, a, clothes=True):
-    """The frame with green spill pulled out of the whole anchor: green no higher than the average of red and blue
-    (the brighter of them would leave a teal edge on a navy shirt). The green screen and tablecloth bounce light onto
-    hands, forearms and the underside of hair, not just the edge. Skin, hair, greys and dark clothes (green at or
-    below that average) are untouched. Clothes that are green themselves (far greener than spill makes anything, and
-    not dark) keep their colour inside the anchor; at its soft edge they're despilled like the rest. When nobody
-    wears green (`clothes`), only a patch well inside the anchor keeps it (a logo on a shirt): green at the rim of a
-    hand or sleeve is the tablecloth's light, and a thin sliver is the screen seen between an arm and the body."""
-    out = frame.copy()
-    f = frame.astype(np.float32)
-    g, rb = f[..., 1], (f[..., 0] + f[..., 2]) / 2
-    solid, green = (a >= 0.98).astype(np.uint8), cloth_green(frame).astype(np.float32)
-    if not clothes:
-        solid = cv2.erode(solid, np.ones((RIM_PX, RIM_PX), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=1)
-        green = cv2.morphologyEx(green, cv2.MORPH_OPEN, np.ones((PATCH_PX, PATCH_PX), np.uint8))
-    keep = cv2.GaussianBlur(green, (5, 5), 0) * solid
-    pulled = np.minimum(g, np.floor(rb))
-    out[..., 1] = np.where(a > 0.01, np.round(pulled + keep * (g - pulled)), g).astype(out.dtype)
-    return out

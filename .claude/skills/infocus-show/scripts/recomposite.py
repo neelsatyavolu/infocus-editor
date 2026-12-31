@@ -36,7 +36,8 @@ from anchor_alpha import (CARD_INK, POSE_MIN, alpha_for, arm_mask, behind_table,
 from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, load_edl,  # noqa: E402
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
-from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead, wears_green  # noqa: E402
+from green_key import cut_out  # noqa: E402
+from green_screen import ROI_PAD as GREEN_ROI_PAD, green_alpha, is_green_take, key_lead, wears_green  # noqa: E402
 from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched, move_drop,  # noqa: E402
                   face_centres, fit, settle, share_transforms, spread_pairs)
 from virtual_set import SET_KEY, geometry, recorded_theme, set_image  # noqa: E402
@@ -141,19 +142,24 @@ def over_budget(elapsed_s, frames_done, frames_total, budget_s=BUDGET_S):
     return 0 < frames_done < frames_total and elapsed_s / frames_done * frames_total > budget_s
 
 
+# The cameras record colour at half the picture's resolution (4:2:0). ffmpeg's default conversion repeats each colour
+# sample over a 2x2 block, which leaves a dotted outline where a red hat meets the green screen; this one interpolates.
+FULL_COLOR = "scale=flags=bicubic+full_chroma_int+full_chroma_inp,format=rgb24"
+
+
 def reader_args(path, first, count, fps, pix_fmt, vf=""):
     """ffmpeg args that write `count` raw frames of `path` from frame `first` exactly, by index. The seek lands a
     second early and trim picks the frame; the timestamps are reset and passed through, or the raw output fills the
     trimmed-off second by repeating its first frame."""
     pre, k = seek_args(first, fps)
-    chain = f"trim=start_frame={k},setpts=PTS-STARTPTS" + (f",{vf}" if vf else "")
+    chain = f"trim=start_frame={k},setpts=PTS-STARTPTS" + (f",{vf}" if vf else "") + (f",{FULL_COLOR}" if pix_fmt == "rgb24" else "")
     return ["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", chain, "-frames:v", str(count), "-fps_mode",
             "passthrough", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]
 
 
 def read_frame(path, frame, fps):
     pre, k = seek_args(frame, fps)
-    out = subprocess.run(["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", f"select=eq(n\\,{k})", "-frames:v", "1",
+    out = subprocess.run(["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", f"select=eq(n\\,{k}),{FULL_COLOR}", "-frames:v", "1",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     if len(out) != W * H * 3:
         raise RuntimeError(f"frame {frame} is past the end of {path}")
@@ -448,7 +454,8 @@ def render_chunk(job):
             y0, y1, x0, x1 = box
             crop = (slice(y0, y1), slice(x0, x1))
             if job["green"]:
-                a = green_alpha(f[crop], vis[crop], job["key"], job["clothes"])
+                share, whole = cut_out(f[crop], vis[crop], job["key"], job["clothes"])
+                a = whole
             else:
                 a = alpha_for(f[crop], vis[crop], plate[crop] if known else None, cam, job["chin"], origin=(y0, x0),
                               tex=tex[crop] if known else None)
@@ -461,7 +468,7 @@ def render_chunk(job):
                 edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
                 a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
             if job["green"]:
-                fg = despill(f[crop], a, job["clothes"]).astype(np.float32) * a[..., None]
+                fg = share * (a / np.maximum(whole, 1e-4))[..., None]          # less wherever cut_and_measure cut
             else:
                 fg = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
             sp = job.get("split")
