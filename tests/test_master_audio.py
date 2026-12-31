@@ -276,3 +276,16 @@ def test_denoising_works_from_any_checkout_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(master_audio, "RNNOISE_MODEL", str(model))
     x = stereo(spoken(1, 0.3))
     assert len(master_audio.denoise(x)) == len(x)
+
+
+def test_a_takes_last_moment_is_its_own_sound(monkeypatch):
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    # arnndn fills only part of its last 10 ms frame: the rest was whatever was in memory, sometimes not even a number
+    sent = []
+    real = master_audio.filt
+    monkeypatch.setattr(master_audio, "filt", lambda x, af: sent.append(len(x)) or real(x, af))
+    x = (np.random.default_rng(1).normal(0, 0.05, (48000 + 79, 2))).astype(np.float32)
+    out = master_audio.denoise(x)
+    assert (sent[0] + master_audio.RNNOISE_DELAY) % master_audio.RNNOISE_FRAME == 0
+    assert len(out) == len(x) and np.isfinite(out).all()

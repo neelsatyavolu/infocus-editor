@@ -29,6 +29,7 @@ BRIGHTER = 1.3                 # an edge pixel is at most this much brighter tha
 RIM_PX = 81                    # when nobody wears green, green this near an anchor's outline is the tablecloth's light...
 PATCH_PX = 31                  # ...and further in only a patch this thick is theirs (a logo, not a sliver of screen)
 LUMA = np.float32([0.2126, 0.7152, 0.0722])
+GREEN_OVER = np.float32([[-0.5, 1, -0.5]])
 
 
 def cut_out(frame, vis, key=None, clothes=True):
@@ -38,13 +39,14 @@ def cut_out(frame, vis, key=None, clothes=True):
         return np.zeros(frame.shape, np.float32), np.zeros(vis.shape, np.float32)
     f = frame.astype(np.float32)
     rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
-    screen, table = _screen(f, rel, vis)
+    small = _shrunk(frame).astype(np.float32)
+    screen, table = _screen(small, rel, vis)
     if screen is None:                                          # no screen in sight: nothing to take out
         return f * vis[..., None], vis.astype(np.float32)
     green, full = _green(f), np.maximum(_green(screen), 12)
     pure = _purity(f, green, screen, full)
     body = cv2.erode(((green < SOLID_LEFT * full) & (pure < SOLID_PURE)).astype(np.uint8), _box(9))
-    anchor = _nearest_colour(f, body * (vis > 0.3))
+    anchor = _nearest_colour(small, body * (vis > 0.3))
     if anchor is None:
         return np.zeros(frame.shape, np.float32), np.zeros(vis.shape, np.float32)
     anchor = _enlarged(anchor, vis.shape)
@@ -99,7 +101,7 @@ def _ramp(x, lo, hi):
 def _green(f):
     """Green over red and blue's mean. Unlike the lead over the brighter of them it mixes in proportion, so half a
     screen pixel over skin reads as half."""
-    return f[..., 1] - (f[..., 0] + f[..., 2]) / 2
+    return cv2.transform(f, GREEN_OVER)
 
 
 def _purity(f, green, screen, full):
@@ -109,23 +111,25 @@ def _purity(f, green, screen, full):
         * np.clip((f[..., 1] - 12) / 12, 0, 1)
 
 
-def _nearest_colour(f, chosen):
-    """The colour of the nearest chosen pixels, at 1/SMALL of the size, or None."""
-    h, w = chosen.shape
-    size = (max(1, w // SMALL), max(1, h // SMALL))
-    weight = (cv2.resize(chosen.astype(np.float32), size, interpolation=cv2.INTER_AREA) > 0.99).astype(np.float32)
-    return spread(cv2.resize(f, size, interpolation=cv2.INTER_AREA), weight)
+def _shrunk(img):
+    h, w = img.shape[:2]
+    return cv2.resize(img, (max(1, w // SMALL), max(1, h // SMALL)), interpolation=cv2.INTER_AREA)
+
+
+def _nearest_colour(small, chosen):
+    """The colour of the nearest chosen pixels (`chosen` in full size, 0 or 1), at 1/SMALL of the size, or None."""
+    return spread(small, (_shrunk(chosen.astype(np.uint8) * 255) >= 253).astype(np.float32))
 
 
 def _enlarged(small, shape):
     return cv2.resize(small, shape[::-1], interpolation=cv2.INTER_LINEAR)
 
 
-def _screen(f, rel, vis):
+def _screen(small, rel, vis):
     """(the screen's colour behind every pixel, 0..1 where the picture is the table), or (None, None). On the table
     it's read past the shadows, which would otherwise pass for a darker screen."""
     h, w = vis.shape
-    small = _nearest_colour(f, cv2.erode(((rel > PLAIN) & (vis < 0.1)).astype(np.uint8), _box(5)))
+    small = _nearest_colour(small, cv2.erode(((rel > PLAIN) & (vis < 0.1)).astype(np.uint8), _box(5)))
     if small is None:
         return None, None
     half = cv2.GaussianBlur(cv2.resize(small, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), (0, 0), 1)
