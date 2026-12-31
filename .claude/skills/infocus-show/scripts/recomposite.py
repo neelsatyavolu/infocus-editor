@@ -463,9 +463,10 @@ def render_chunk(job):
                 up = np.clip((job["chin"] + 80 - np.arange(y0, y1, dtype=np.float32)) / 80, 0, 1)[:, None]
                 sky = set_key.cut_out(f[crop], a, vis[crop], behind[crop], up) if known else None
                 if sky is not None:                                 # hair filmed against the window
-                    w = sky[2]
-                    share = share * (1 - w[..., None]) + sky[0] * w[..., None]
-                    a = a * (1 - w) + sky[1] * w
+                    a = a.copy()
+                    hair, thin, w, at = sky
+                    share[at] += (hair - share[at]) * w[..., None]
+                    a[at] += (thin - a[at]) * w
             whole = a
             a, area = cut_and_measure(a, [(bx0 - x0, by0 - y0, bx1 - x0, by1 - y0) for bx0, by0, bx1, by1 in olds])
             # The table top goes in front: under its back edge (where it lands once moved) only arms and hands stay.

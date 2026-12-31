@@ -34,10 +34,11 @@ def filmed(thin=0.0):
 def moved(frame, vis, back):
     matte = anchor_alpha.alpha_for(frame, vis, back, "M", 600)
     old = anchor_alpha.unmix(frame, matte, back) * matte[..., None]
-    share, alpha, w = set_key.cut_out(frame, matte, vis, back, UP)
+    hair, thin, w, at = set_key.cut_out(frame, matte, vis, back, UP)
     was = old + NIGHT * (1 - matte[..., None])
-    share = old * (1 - w[..., None]) + share * w[..., None]
-    alpha = matte * (1 - w) + alpha * w
+    share, alpha = old.copy(), matte.copy()
+    share[at] += (hair - share[at]) * w[..., None]
+    alpha[at] += (thin - alpha[at]) * w
     return was, share + NIGHT * (1 - alpha[..., None])
 
 
