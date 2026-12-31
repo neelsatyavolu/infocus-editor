@@ -200,12 +200,15 @@ class Worker:
         self._acks += [a.as_json() for a in acks]
         await self.refresh_health(force=True)
 
+    async def _beat(self) -> None:
+        try:
+            await self.heartbeat_once()
+        except Exception as e:  # noqa: BLE001 - keep beating through network blips
+            log.warning("heartbeat failed: %s", e)
+
     async def heartbeat_forever(self) -> None:
         while True:
-            try:
-                await self.heartbeat_once()
-            except Exception as e:  # noqa: BLE001 - keep beating through network blips
-                log.warning("heartbeat failed: %s", e)
+            await self._beat()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), self._heartbeat_interval())
             self._wake.clear()
@@ -379,6 +382,9 @@ class Worker:
 
     async def _serve(self) -> None:
         await self.refresh_health(force=True)
+        # Hear the Portal's version pin before the first update check: without it a pinned Mac goes back to the newest
+        # release, sees the pin, updates again, and never settles.
+        await self._beat()
         beat = asyncio.create_task(self.heartbeat_forever())
         try:
             while True:

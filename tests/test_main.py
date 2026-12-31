@@ -186,6 +186,28 @@ async def test_pinned_target_from_the_heartbeat_and_failed_update_reported_in_he
     assert last.ok and last.problems[-1].startswith("Update to v0.1.5 failed")
 
 
+async def test_the_first_update_check_already_knows_the_portals_pin():
+    """12-31-2026: a Mac pinned to v0.3.0-rc.1 checked for updates before its first heartbeat, so it went back to the
+    newest release, saw the pin, updated again, and so on every 50 seconds."""
+    portal = FakePortal(target="v0.3.0-rc.1")
+    beat, seen = portal.heartbeat, []
+
+    async def slow_heartbeat(**kw):
+        await asyncio.sleep(0.05)
+        return await beat(**kw)
+
+    def update(target, problems):
+        seen.append(target)
+        return UpdateResult("current", target)
+
+    portal.heartbeat = slow_heartbeat
+    w = worker(portal, lambda c, e: None, update=update)
+    task = asyncio.create_task(w.serve())
+    await asyncio.sleep(0.3)
+    task.cancel()
+    assert seen and seen[0] == "v0.3.0-rc.1"
+
+
 def test_restart_for_update_exits_with_the_update_code(monkeypatch):
     class Updated:
         async def serve(self):
