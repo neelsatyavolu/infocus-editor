@@ -48,6 +48,9 @@ def loudness_rows(video, layout, edl):
                          "note": "too short to measure"})
             continue
         lufs, peak = loudness(video, a + 0.1, b - 0.1)
+        if not peak_ok(peak, target):                        # the loudest moment can be right at the segment's edge
+            _, whole = loudness(video, a, b)
+            peak = whole if peak_ok(whole, target) else peak
         rows.append({"segment": s["id"], "kind": s["kind"], "lufs": lufs, "peak": peak, "ok": peak_ok(peak, target)})
     return rows
 

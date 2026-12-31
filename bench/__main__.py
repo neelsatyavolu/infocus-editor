@@ -236,6 +236,8 @@ def cmd_report(args: argparse.Namespace) -> None:
     if args.against:
         base = json.loads(baseline_path.read_text())
         dev = set(json.loads((corpus_root() / "split.json").read_text())["dev"])
+        if dev - set(base):
+            raise SystemExit(f"the baseline has no run of {', '.join(sorted(dev - set(base)))}: it can't gate a release")
         cand = report.gate_rows([r for r in rows if r["show"] in dev], args.setup)
         ok, reasons = report.gate({s: r for s, r in base.items() if s in dev}, cand)
         out += ["", f"## Ship gate against the baseline: {'PASS' if ok else 'FAIL'}", ""]

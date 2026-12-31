@@ -40,8 +40,9 @@ CORE_PX = 25                  # this far inside Vision's matte, whatever isn't n
 CLOTH_REL = 0.7               # clothes), so the key's soft ramp only shapes the outline, not the clothes inside it
 EDGE_R, EDGE_EPS = 3, 1e-4     # guided filter that snaps the key's edge to the picture (the camera's 4:2:0 chroma
                                # leaves a blocky, speckled edge in curly hair otherwise)
+PAIR_WIDTH = 0.62       # a blob this wide is two anchors touching: one spans up to 0.53, two 0.72 or more (12-04 to 12-11-2026)
 PERSON_SHARE = 0.02            # of the frame: a non-key blob at least this big is a person
-TOP_MARGIN = 0.03              # of the height: a blob reaching higher than this is studio clutter, not a seated anchor
+TOP_MARGIN = 0.005             # of the height: a blob reaching higher than this is studio clutter, not a seated anchor
 NEAR_PX = 31                   # how far past Vision's matte the key may still find hair and edges
 ATTACH_PX = 181              # a non-key part joined to an anchor is theirs this far past Vision's matte: Vision leaves
                              # out a Santa hat's tail and pom-pom (12-02-2026), which the key alone sees plainly
@@ -119,7 +120,8 @@ def is_green_take(frames, masks=None):
 
 
 def people(f):
-    """Centre x (0..1 of the width) of each person-sized blob that isn't key, left to right. A blob reaching the
+    """Centre x (0..1 of the width) of each person-sized blob that isn't key, left to right. Two anchors who touch
+    make one wide blob, which counts as both. A blob reaching the
     top of the frame is clutter beside the green screen (a light, a flat), never a seated anchor with headroom."""
     h, w = f.shape[:2]
     solid = (~key_mask(f)).astype(np.uint8)
@@ -129,7 +131,8 @@ def people(f):
     out = []
     for i in range(1, n):
         if stats[i, cv2.CC_STAT_AREA] >= PERSON_SHARE * h * w and stats[i, cv2.CC_STAT_TOP] > TOP_MARGIN * h:
-            out.append(float(cents[i][0]) / w)
+            x, wide = float(cents[i][0]) / w, stats[i, cv2.CC_STAT_WIDTH] / w
+            out += [x - wide / 4, x + wide / 4] if wide > PAIR_WIDTH else [x]
     return sorted(out)
 
 

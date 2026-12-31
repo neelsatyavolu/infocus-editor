@@ -269,3 +269,26 @@ def test_a_dim_strip_of_screen_inside_the_matte_still_keys():
     vis[int(0.24 * H):, 768:1180] = 1
     a = green_screen.green_alpha(f, vis)
     assert a[int(0.6 * H):1000, 1156:1170].max() < 0.1
+
+
+def test_two_anchors_who_touch_are_still_a_two_shot():
+    """12-11-2026: leaning together made one blob, and the two-shot read as a side camera."""
+    from green_screen import green_camera
+    f = np.zeros((180, 320, 3), np.uint8)
+    f[...] = (40, 200, 60)
+    f[60:180, 40:275] = (150, 120, 110)                        # 73% of the width, touching
+    assert green_camera(f) == "M"
+    f[...] = (40, 200, 60)
+    f[60:180, 20:185] = (150, 120, 110)                        # one anchor with arms wide: 52%
+    assert green_camera(f) == "R"
+
+
+def test_a_tall_hat_near_the_top_of_the_frame_is_still_an_anchor():
+    from green_screen import green_camera
+    f = np.zeros((270, 480, 3), np.uint8)
+    f[...] = (40, 200, 60)
+    f[4:260, 70:240] = (150, 120, 110)                         # 12-11-2026: a Santa hat 4 px from the top
+    f[12:260, 262:425] = (150, 120, 110)
+    assert green_camera(f) == "M"
+    f[0:12, 262:425] = (90, 90, 90)                            # this one runs off the top: a light, not an anchor
+    assert green_camera(f) == "R"

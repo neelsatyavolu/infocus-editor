@@ -111,6 +111,7 @@ def loudness(x):
     return float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r)[-1])
 
 
+EDGE_S = 0.1                   # a segment's first and last moments, where the cut can click
 MAX_LIFT_DB = 6.0
 SILENT_LUFS = -60.0
 
@@ -125,11 +126,19 @@ def true_peak_db(x):
 
 def to_peak(x, peak_dbfs):
     """One static gain so the true peak sits at peak_dbfs. Cuts are unlimited; boosts stop at MAX_LIFT_DB.
+    The peak is read without the first and last EDGE_S (as verify_render.py reads it): a click where the take is cut
+    is held at the ceiling there instead of turning the whole take down.
     Returns (signal, gain in dB, whether the ceiling was reached)."""
-    gain = peak_dbfs - true_peak_db(x)
+    edge = int(EDGE_S * SR)
+    inside = x[edge:-edge] if len(x) > 4 * edge else x
+    gain = peak_dbfs - true_peak_db(inside)
     reached = gain <= MAX_LIFT_DB
     gain = min(gain, MAX_LIFT_DB)
-    return x * np.float32(10 ** (gain / 20)), gain, reached
+    out = x * np.float32(10 ** (gain / 20))
+    if inside is not x:
+        ceiling = np.float32(10 ** (peak_dbfs / 20))
+        out = np.concatenate([np.clip(out[:edge], -ceiling, ceiling), out[edge:-edge], np.clip(out[-edge:], -ceiling, ceiling)])
+    return out, gain, reached
 
 
 def fit(x, n):

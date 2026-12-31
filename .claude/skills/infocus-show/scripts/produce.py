@@ -129,11 +129,8 @@ def recomposite(steps, edl):
         missing = {s["id"] for s in edl["segments"] if s["id"] in redone
                    and not os.path.exists(recomposite_file(steps.show, s))}
         todo = [i for i in takes if i in {t for t, _ in stale_takes(steps.show, edl)} | missing]
-        if len(todo) > len(takes) / 2:
-            steps.script("recomposite.py", steps.show)
-        else:
-            for i in todo:
-                steps.script("recomposite.py", steps.show, "--only", i, label=f"recomposite {i}")
+        if todo:
+            steps.script("recomposite.py", steps.show, *([] if len(todo) == len(takes) else ["--only", ",".join(todo)]))
     kept = recomposited_takes(steps.show, edl)
     foregrounds(steps, edl, [s for s in card_segments(edl) if s["id"] not in kept])
 

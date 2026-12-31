@@ -15,6 +15,7 @@ recording is frame t + offsetFrames of each of its files. Writes <show_dir>/anal
 All frame numbers are frames of the recording's timeline (what edl.json "in"/"out" use for this recording).
 """
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from analyze import SH, SW, classify, middle_set, speech_runs, tc, transcribe, windows  # noqa: E402
-from common import fps_value, probe, seek_args  # noqa: E402
+from common import ensure_tool, fps_value, probe, seek_args  # noqa: E402
 
 FEEDS = ("M", "L", "R")
 MW, MH = 640, 360                  # decode size for classes and sheets (mouths come from mouth_video.swift)
@@ -36,7 +37,6 @@ READERS = 4                    # speech runs whose faces are read at once
 FROZEN_DIFF = 0.4                  # mean abs frame difference under which a feed counts as frozen (held)
 READER_RATIO = 1.3                 # one side's mouth movement must beat the other's by this to name a reader
 MIN_MOUTH = 0.3                    # ...and move at least this much (lip-gap spread x100): stillness names nobody
-MOUTH_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "mouth_video")
 
 
 def feed_length(info, fps):
@@ -57,18 +57,9 @@ def open_feed(path, offset, n, fps):
                             stdout=subprocess.PIPE)
 
 
-def ensure_mouth_tool():
-    """Compile the Apple Vision face-landmark tool on first use."""
-    if not os.path.exists(MOUTH_TOOL):
-        os.makedirs(os.path.dirname(MOUTH_TOOL), exist_ok=True)
-        subprocess.run(["swiftc", "-O", os.path.join(os.path.dirname(MOUTH_TOOL), "..", "mouth_video.swift"),
-                        "-o", MOUTH_TOOL], check=True, capture_output=True)
-    return MOUTH_TOOL
-
-
 def mouth_track(path, start_s, end_s, every):
     """[(seconds, [(face centre x, mouth openness), ...]), ...] from Vision face landmarks."""
-    out = subprocess.run([ensure_mouth_tool(), path, f"{start_s:.4f}", f"{end_s:.4f}", str(every)],
+    out = subprocess.run([ensure_tool("mouth_video"), path, f"{start_s:.4f}", f"{end_s:.4f}", str(every)],
                          capture_output=True, text=True).stdout
     rows = []
     for line in out.splitlines():
@@ -79,37 +70,40 @@ def mouth_track(path, start_s, end_s, every):
 
 
 def scan(cams, n, fps, package):
-    mid = middle_set(package)
+    """Every feed's camera classes and frame differences, and the contact-sheet rows: one process per feed."""
     feeds = [k for k in FEEDS if k in cams]
-    procs = {k: open_feed(cams[k]["path"], int(cams[k]["offsetFrames"]), n, fps) for k in feeds}
-    every = int(round(SHEET_EVERY_S * fps))
-    size = MW * MH * 3
-    st = {k: {"cam": [], "diff": []} for k in feeds}
-    sheet_rows, prev = [], {}
+    jobs = [(cams[k]["path"], int(cams[k]["offsetFrames"]), n, fps, package) for k in feeds]
+    with multiprocessing.get_context("spawn").Pool(len(jobs)) as pool:
+        found = dict(zip(feeds, pool.map(scan_feed, jobs)))
+    st = {k: {"cam": found[k][0], "diff": found[k][1]} for k in feeds}
+    times = sorted({t for k in feeds for t in found[k][2]})
+    return st, [(t, {k: found[k][2][t] for k in feeds if t in found[k][2]}) for t in times]
+
+
+def scan_feed(job):
+    """(camera class of each frame, its difference from the one before, {frame: contact-sheet picture}) of a feed."""
+    path, offset, n, fps, package = job
+    cv2.setNumThreads(1)
+    mid, every, size = middle_set(package), int(round(SHEET_EVERY_S * fps)), MW * MH * 3
+    cams, diffs, sheet, prev = [], [], {}, None
+    p = open_feed(path, offset, n, fps)
     for t in range(n):
-        row = {}
-        for k in feeds:
-            buf = procs[k].stdout.read(size)
-            if len(buf) < size:
-                st[k]["cam"].append("missing")
-                st[k]["diff"].append(0.0)
-                continue
-            f = np.frombuffer(buf, np.uint8).reshape(MH, MW, 3)
-            small = cv2.resize(f, (SW, SH), interpolation=cv2.INTER_AREA)
-            st[k]["cam"].append(classify(small, mid, green_as_camera=True))
-            tiny = cv2.resize(small, (96, 54), interpolation=cv2.INTER_AREA).astype(np.int16)
-            st[k]["diff"].append(float(np.abs(tiny - prev[k]).mean()) if k in prev else 0.0)
-            prev[k] = tiny
-            if t % every == 0:
-                row[k] = cv2.resize(f, (320, 180), interpolation=cv2.INTER_AREA)
-        if row:
-            sheet_rows.append((t, row))
-        if t % 3000 == 0 and t:
-            print(f"  scanned {t}/{n} frames", flush=True)
-    for p in procs.values():
-        p.stdout.close()
-        p.wait()
-    return st, sheet_rows
+        buf = p.stdout.read(size)
+        if len(buf) < size:
+            cams.append("missing")
+            diffs.append(0.0)
+            continue
+        f = np.frombuffer(buf, np.uint8).reshape(MH, MW, 3)
+        small = cv2.resize(f, (SW, SH), interpolation=cv2.INTER_AREA)
+        cams.append(classify(small, mid, green_as_camera=True))
+        tiny = cv2.resize(small, (96, 54), interpolation=cv2.INTER_AREA).astype(np.int16)
+        diffs.append(float(np.abs(tiny - prev).mean()) if prev is not None else 0.0)
+        prev = tiny
+        if t % every == 0:
+            sheet[t] = cv2.resize(f, (320, 180), interpolation=cv2.INTER_AREA)
+    p.stdout.close()
+    p.wait()
+    return cams, diffs, sheet
 
 
 def feed_runs(st, fps):
@@ -256,7 +250,10 @@ def main(argv):
 
     spans = [(a_s, b_s, int(a_s * fps), min(n, int(b_s * fps))) for a_s, b_s in runs]
     spans = [r for r in spans if r[3] - r[2] >= fps * 0.5]
-    ensure_mouth_tool()
+    try:
+        ensure_tool("mouth_video")                           # once, before the readers all want it
+    except (OSError, subprocess.CalledProcessError):
+        pass                                                 # no Swift here: mouth_scores does without the cue
     with ThreadPoolExecutor(READERS) as pool:
         speech = list(pool.map(lambda r: speech_row(cams, segs, fps, *r), spans))
     result = {"recording": rid, "fps": rate, "frames": n, "cameras": cams, "feeds": feeds, "speech": speech,

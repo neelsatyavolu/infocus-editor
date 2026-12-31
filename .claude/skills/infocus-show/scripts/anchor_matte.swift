@@ -1,16 +1,17 @@
-// usage: anchor_matte <in.mov> <first_frame> <count> <keep>  > matte.gray   (1920x1080 8-bit gray frames on stdout)
+// usage: anchor_matte <in.mov> <first_frame> <count> <keep> [every]  > matte.gray   (1920x1080 8-bit gray frames on stdout)
 // Vision person instance masks on frames [first, first + count) by index (fewer at the end of the file): keeps only
 // the <keep> largest people (the anchors), so a neighbour's shoulder or arm at the frame edge drops out. Soft matte
-// at full resolution.
+// at full resolution. With [every] = 2, every second frame repeats the matte before it (half the Vision work).
 import AVFoundation
 import CoreImage
 import Vision
 
 let args = CommandLine.arguments
-guard args.count == 5, let first = Int(args[2]), let count = Int(args[3]), let keep = Int(args[4]), first >= 0 else {
-    FileHandle.standardError.write("usage: anchor_matte <in> <first_frame> <count> <keep>\n".data(using: .utf8)!)
+guard args.count >= 5, let first = Int(args[2]), let count = Int(args[3]), let keep = Int(args[4]), first >= 0 else {
+    FileHandle.standardError.write("usage: anchor_matte <in> <first_frame> <count> <keep> [every]\n".data(using: .utf8)!)
     exit(2)
 }
+let every = args.count > 5 ? max(1, Int(args[5]) ?? 1) : 1
 let asset = AVURLAsset(url: URL(fileURLWithPath: args[1]))
 let track = asset.tracks(withMediaType: .video)[0]
 let frameDur = track.minFrameDuration.isValid && track.minFrameDuration.seconds > 0
@@ -48,6 +49,11 @@ func areas(_ obs: VNInstanceMaskObservation) -> [Int: Int] {
 while written < count, let sample = output.copyNextSampleBuffer() {
     let index = Int(((CMSampleBufferGetPresentationTimeStamp(sample).seconds - origin) / frameDur).rounded())
     guard index >= first, let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+    if written % every != 0 {
+        out.write(Data(gray))
+        written += 1
+        continue
+    }
     let handler = VNImageRequestHandler(cvPixelBuffer: pixels)
     let request = VNGeneratePersonInstanceMaskRequest()
     try handler.perform([request])

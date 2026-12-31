@@ -32,6 +32,7 @@ Rules (frames are render frames for 1, source frames for 2-4):
                      not a cut in the sound)
 """
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -50,6 +51,7 @@ from common import (FOLLOW_BOX, H, NAMEBAR_BAND, W, expand, fps_value, is_fixup,
 RULES = {1: "switcher_frames", 2: "cover_span", 3: "cover_shape", 4: "uncovered", 5: "intro_outro", 6: "audio",
          7: "basics", 8: "side_set", 9: "shot_length", 10: "av_sync", 11: "recording_range", 12: "set", 13: "cut_in_speech"}
 MIN_SHOT_S = 1.5
+SCAN_PART = 600          # render frames one process classifies at a time
 CUT_SPEECH_TOL_S = 0.12   # rule 13: how far inside a speech run a cut may land (the runs are measured in 0.05 s steps)
 SIDE_SHARE = 0.9     # rule 8: share of a take's frames that must show its side set
 SYNC_SR = 8000       # rule 10 analysis rate
@@ -158,32 +160,39 @@ def overlay_regions(edl, layout, show_dir):
 
 def render_cams(render, edl, layout, show_dir):
     """Camera class of every render frame inside a source take: {take id: [class, ...]} ("missing" past the end).
-    The edit's own overlays are left out of each frame they're on."""
+    The edit's own overlays are left out of each frame they're on. The takes are read in parts, side by side."""
     segs = [s for s in layout["segments"] if s["kind"] == "source" and s["rec_out"] > s["rec_in"]]
     if not segs:
         return {}
     regions = overlay_regions(edl, layout, show_dir)
+    parts = [(s["id"], a, min(a + SCAN_PART, s["rec_out"])) for s in segs for a in range(s["rec_in"], s["rec_out"], SCAN_PART)]
+    jobs = [(render, fps_value(edl["fps"]), a, b, package_dir(edl), [r for r in regions if r[0] < b and r[1] > a])
+            for _, a, b in parts]
+    cams = {s["id"]: [] for s in segs}
+    with multiprocessing.get_context("spawn").Pool(min(len(jobs), max(2, (os.cpu_count() or 4) // 2))) as pool:
+        for (sid, _, _), seen in zip(parts, pool.map(classes_between, jobs, chunksize=1)):
+            cams[sid] += seen
+    return cams
 
-    def ignore(t):
-        on = [m for a, b, m in regions if a <= t < b]
-        return np.logical_or.reduce(on) if on else None
-    mid = middle_set(package_dir(edl))
-    expr = "+".join(f"between(n\\,{s['rec_in']}\\,{s['rec_out'] - 1})" for s in segs)
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", render, "-vf", f"select='{expr}',scale={SW}:{SH}:flags=area",
-                          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                         stdout=subprocess.PIPE)
-    size = SW * SH * 3
-    cams = {}
-    for s in segs:
-        seen = []
-        for t in range(s["rec_in"], s["rec_out"]):
-            buf = p.stdout.read(size)
-            seen.append(classify(np.frombuffer(buf, np.uint8).reshape(SH, SW, 3), mid, ignore(t)) if len(buf) == size
-                        else "missing")
-        cams[s["id"]] = seen
+
+def classes_between(job):
+    """Camera class of render frames [a, b)."""
+    render, fps, a, b, package, regions = job
+    cv2.setNumThreads(1)
+    mid = middle_set(package)
+    pre, skip = seek_args(a, fps)
+    p = subprocess.Popen(["ffmpeg", "-v", "error", *pre, "-i", render, "-vf",
+                          f"select=gte(n\\,{skip}),scale={SW}:{SH}:flags=area", "-frames:v", str(b - a),
+                          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    size, seen = SW * SH * 3, []
+    for t in range(a, b):
+        buf = p.stdout.read(size)
+        on = [m for x, y, m in regions if x <= t < y]
+        ignore = np.logical_or.reduce(on) if on else None
+        seen.append(classify(np.frombuffer(buf, np.uint8).reshape(SH, SW, 3), mid, ignore) if len(buf) == size else "missing")
     p.stdout.close()
     p.wait()
-    return cams
+    return seen
 
 
 def rule_switcher_frames(cams, layout):
