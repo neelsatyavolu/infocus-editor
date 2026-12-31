@@ -18,7 +18,7 @@ UNATTENDED = (
 
 FALLBACK_PREFACE = (
     "This continues an earlier edit in a new session. If the show folder already has work in it, read "
-    "edl.json and README.md in the show folder and `decisions` in result.json in the job folder before "
+    "edl.json and decisions.json in the show folder and result.json in the job folder before "
     "changing anything, so you keep every earlier decision.\n\n"
 )
 

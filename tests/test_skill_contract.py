@@ -87,7 +87,7 @@ def test_schema_rejects_malformed_results(bad):
 def test_skill_never_asks_and_names_the_contract():
     text = (SKILL / "SKILL.md").read_text()
     assert "AskUserQuestion" not in text
-    for needle in ("brief.json", "result.json", "progress.py", "verify_render.py", "build_ffmpeg.py", "houseRules",
+    for needle in ("brief.json", "result.json", "prep.md", "produce.py", "--finish", "verify_render.py", "houseRules",
                    "abort"):
         assert needle in text, needle
 
@@ -106,7 +106,7 @@ def test_skill_names_the_recomposite_triggers():
     """Re-compositing is opt-in: the brief's checkbox or the producer's note turns it on, and the
     skill runs the scripts that do it and the check that holds it to one set."""
     text = (SKILL / "SKILL.md").read_text()
-    for needle in ("brief.recomposite", "recomposite.py", "poster_pick.py", "12, one set"):
+    for needle in ("brief.recomposite", "recomposite.py", "produce.py", "12, one set"):
         assert needle in text, needle
 
 

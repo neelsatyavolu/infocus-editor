@@ -35,6 +35,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -713,32 +714,35 @@ def verify(show_dir, render=None, only=None):
         failures += basics
     has_video = not any("no video" in f["detail"] or "can't read" in f["detail"] for f in basics)
     has_audio = not any("no audio" in f["detail"] for f in basics)
-    cams = render_cams(render, edl, layout, show_dir) if has_video and want & {1, 8} else {}
+    used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
+    programs = {rid: (load_analysis(show_dir, edl, rid), recording_view(edl, rid)) for rid, rec in recordings(edl).items()
+                if rec["kind"] == "program" and rid in used}
+    with ThreadPoolExecutor() as pool:                       # the four rules that decode video or sound, side by side
+        seen = pool.submit(render_cams, render, edl, layout, show_dir) if has_video and want & {1, 8} else None
+        heard = pool.submit(rule_audio, render, layout, edl, levels) if 6 in want and has_audio else None
+        synced = pool.submit(rule_av_sync, render, edl, layout) if 10 in want and has_audio else None
+        covered = [pool.submit(rule_covers, view, layout, analysis, show_dir) for analysis, view in programs.values()
+                   if want & {2, 3} and analysis.get("baked_overlays") and any(o.get("covers") for o in view.get("overlays", []))]
+    cams = seen.result() if seen else {}
     if 1 in want:
         failures += rule_switcher_frames(cams, layout)
     if 5 in want:
         failures += rule_intro_outro(edl)
-    used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
-    for rid, rec in recordings(edl).items():
-        if rec["kind"] != "program" or rid not in used:
-            continue
-        analysis, view = load_analysis(show_dir, edl, rid), recording_view(edl, rid)
-        baked = analysis.get("baked_overlays") and any(o.get("covers") for o in view.get("overlays", []))
-        if want & {2, 3} and baked:
-            failures += [f for f in rule_covers(view, layout, analysis, show_dir) if f["ruleNumber"] in want]
+    failures += [f for c in covered for f in c.result() if f["ruleNumber"] in want]
+    for analysis, view in programs.values():
         if 4 in want:
             failures += rule_uncovered(view, analysis, rendered_recomposited(layout, recomposited_takes(show_dir, edl)))
         if 5 in want:
             failures += rule_switcher_regions(view, analysis)
-    if 6 in want and has_audio:
-        audio_fails, rows = rule_audio(render, layout, edl, levels)
+    if heard:
+        audio_fails, rows = heard.result()
         failures += audio_fails
     if 8 in want:
         failures += rule_side_set(cams, edl, layout)
     if 9 in want:
         failures += rule_shot_length(edl)
-    if 10 in want and has_audio:
-        sync_fails, notes = rule_av_sync(render, edl, layout)
+    if synced:
+        sync_fails, notes = synced.result()
         failures += sync_fails
     if 11 in want:
         failures += rule_recording_range(edl)
