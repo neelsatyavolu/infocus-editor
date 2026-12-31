@@ -33,6 +33,7 @@ PROFILE_EVERY_S = 2.0
 CAMERAS = ("M", "L", "R")
 AMBIGUOUS_RATIO = 1.5  # between this and MIN_CONFIDENCE: maybe the same recording
 SOLID_RATIO = 3.0  # grouped below this: grouped, but a person should check
+SAME_LENGTH_S = 0.5  # cameras started and stopped together are this close in length
 PROGRAM_FS_SHARE = 0.03
 PROGRAM_CUTS_PER_MIN = 2.0
 CAMERA_SHARE = 0.15  # a camera class counts as present in a feed above this share
@@ -206,6 +207,9 @@ class Detector:
                     parent[find(j)] = find(i)
                 elif result.confidence >= AMBIGUOUS_RATIO:
                     maybe.append((i, j, result))
+        for i, j in self._silent_partners(files):
+            strong[(min(i, j), max(i, j))] = SyncResult(0.0, SOLID_RATIO)
+            parent[find(i)] = find(j)
         groups: dict[int, list[int]] = {}
         for i in range(len(files)):
             groups.setdefault(find(i), []).append(i)
@@ -216,6 +220,20 @@ class Detector:
                     "grouping", f"{files[i].cand.name} and {files[j].cand.name} might be the same recording "
                                 f"(weak audio match, ratio {result.confidence:.1f}); treated as separate", True))
         return [(members, {k: v for k, v in strong.items() if k[0] in members}) for members in groups.values()]
+
+    def _silent_partners(self, files: list[_File]) -> list[tuple[int, int]]:
+        """(silent file, the file it was recorded with): a camera whose mic was dead can't be matched by its sound,
+        but the switcher starts and stops the cameras together, so an equally long file was rolling with it."""
+        pairs = []
+        for i, f in enumerate(files):
+            if f.env is not None:
+                continue
+            gaps = sorted((abs(g.info.duration - f.info.duration), j) for j, g in enumerate(files) if g.env is not None)
+            if gaps and gaps[0][0] <= SAME_LENGTH_S:
+                pairs.append((i, gaps[0][1]))
+                self._flag("grouping", f"{f.cand.name} has no sound; lined it up with "
+                                       f"{files[gaps[0][1]].cand.name}, which is as long. Check its lip sync")
+        return pairs
 
     # ---- offsets and roles ----------------------------------------------------------
 
@@ -388,7 +406,15 @@ class Detector:
         confidence = 1.0 if ratio == float("inf") else round(1 - 1 / ratio, 3)
         times = [f.cand.mtime for f in group if f.cand.mtime is not None]
         sort_key = (min(times) if times else float("inf"), min(f.cand.order for f in group))
-        return {"kind": kind, "frames": round((end - start) * FPS), "confidence": confidence, "files": entries,
+        main = next((k for k, f in enumerate(group) if f.role == "M"), None)
+        if main is None:
+            main = next((k for k, f in enumerate(group) if f.role == "program"), 0)
+        heard = next((f for f in group if f.env is not None), None)
+        sound = {}
+        if group[main].env is None and heard is not None:
+            sound = {"sound": heard.role}
+            self._flag("sound", f"{group[main].cand.name} has no sound; used {heard.cand.name}'s instead")
+        return {"kind": kind, "frames": round((end - start) * FPS), "confidence": confidence, "files": entries, **sound,
                 "_sort": sort_key, "_weak": len(group) > 1 and ratio < SOLID_RATIO}
 
     @staticmethod
@@ -396,7 +422,7 @@ class Detector:
         order = {"program": 0, "M": 1, "L": 2, "R": 3}
         files = sorted(rec["files"], key=lambda f: order[f["role"]])
         return {"id": rec["id"], "kind": rec["kind"], "frames": rec["frames"], "confidence": rec["confidence"],
-                "files": files}
+                "files": files, **({"sound": rec["sound"]} if "sound" in rec else {})}
 
 
 def structure_summary(recordings: Sequence[dict[str, Any]]) -> str:

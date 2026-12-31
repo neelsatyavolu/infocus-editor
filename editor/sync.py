@@ -21,6 +21,7 @@ ENVELOPE_MS = 10
 MAX_SYNC_S = 600  # the first 10 minutes are plenty to find the offset
 MIN_CONFIDENCE = 2.0
 EXCLUDE_S = 0.5
+SILENT_PEAK = 0.001  # -60 dBFS
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -75,5 +76,9 @@ def correlate_envelopes(a: np.ndarray, b: np.ndarray, rate: int = ENV_RATE) -> S
 
 
 def audio_envelope(path: Path, run: Run = subprocess.run) -> np.ndarray | None:
+    """None when the file has no sound to match by: no audio stream, or a dead mic's silence (which would "match"
+    anything perfectly, at offset 0)."""
     samples = read_audio(path, run)
-    return envelope(samples) if samples is not None and samples.size else None
+    if samples is None or not samples.size or np.abs(samples).max() < SILENT_PEAK:
+        return None
+    return envelope(samples)

@@ -439,3 +439,40 @@ def test_same_named_files_are_corrected_separately(tmp_path):
     found = fs.detector(tmp_path / "show").detect([m, a, b])
     roles = {n: r for n, r, _ in files_of(found.data["recordings"][0])}
     assert roles == {"01.mov": "M", "02.mov": "L", "03.mov": "R"}
+
+
+# ---- a dead mic ------------------------------------------------------------------------
+
+
+def test_a_centre_camera_with_a_dead_mic_joins_its_recording_and_borrows_the_sound(tmp_path):
+    files, talk = Files(tmp_path / "in"), speechy(50, 1)
+    cams = [files.add(audio=None, seconds=50.2, picture=("M",) * 20, name="Center.mov"),
+            files.add(audio=talk, picture=("L",) * 20), files.add(audio=talk, picture=("R",) * 20)]
+    found = files.detector(tmp_path / "show").detect(cams)
+    rec, = found.data["recordings"]
+    assert [f["role"] for f in rec["files"]] == ["M", "L", "R"] and rec["sound"] in ("L", "R")
+    assert found.needs_review and any("no sound" in d["detail"] for d in found.decisions if d["flagged"])
+
+
+def test_a_silent_file_of_another_length_stays_apart(tmp_path):
+    files = Files(tmp_path / "in")
+    found = files.detector(tmp_path / "show").detect([files.add(audio=None, seconds=80, picture=("M",) * 20),
+                                                      files.add(audio=speechy(50, 1), picture=("L",) * 20)])
+    assert len(found.data["recordings"]) == 2
+
+
+def test_silence_is_no_envelope(tmp_path):
+    from editor.sync import audio_envelope
+    quiet = np.zeros(SAMPLE_RATE * 3, np.float32).tobytes()
+    assert audio_envelope(tmp_path / "x.mov", lambda *a, **k: subprocess.CompletedProcess(a, 0, quiet, b"")) is None
+
+
+def test_a_take_hears_the_camera_the_recording_names():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".claude/skills/infocus-show/scripts"))
+    from common import segment_audio
+    files = [{"path": f"/{r}.mov", "role": r, "offsetFrames": n} for n, r in enumerate("MLR")]
+    rec = {"id": "r1", "kind": "multicam", "files": files}
+    seg = {"id": "a", "kind": "source", "recording": "r1", "cam": "R"}
+    assert segment_audio({"recordings": [rec]}, seg) == ("/M.mov", 0)
+    assert segment_audio({"recordings": [{**rec, "sound": "L"}]}, seg) == ("/L.mov", 1)

@@ -242,7 +242,7 @@ def main(argv):
     print(f"recording {rid}: {n} frames ({n / fps:.1f} s), cameras {', '.join(cams)}", flush=True)
     package = os.environ.get("INFOCUS_PACKAGE")
     with ThreadPoolExecutor(1) as pool:                      # whisper runs on the GPU while the CPU reads the picture
-        heard = pool.submit(listen, cams["M"], n, fps, adir)
+        heard = pool.submit(listen, cams.get(rec.get("sound"), cams["M"]), n, fps, adir)
         st, sheet_rows = scan(cams, n, fps, package)
         feeds = feed_runs(st, fps)
         save_sheets(sheet_rows, fps, os.path.join(adir, "sheets"))

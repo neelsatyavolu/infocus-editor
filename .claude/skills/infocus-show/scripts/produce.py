@@ -12,6 +12,7 @@ Exit 0 = the render passed every check, 1 = the cut list or the render failed on
 
 The second form writes the poster and result.json from show/decisions.json, the checks and what the scripts flagged.
 """
+import functools
 import hashlib
 import json
 import os
@@ -46,8 +47,15 @@ def run_script(cmd, log):
         return subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
 
 
+@functools.lru_cache(1)
+def scripts_version():
+    """Changes when any script does: a job resumed after an editor update makes its outputs again."""
+    files = sorted(p for p in Path(SCRIPTS).iterdir() if p.suffix in (".py", ".mjs", ".swift"))
+    return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()[:16]
+
+
 def signature(*parts):
-    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([scripts_version(), *parts], sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 class Steps:

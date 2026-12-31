@@ -193,9 +193,10 @@ def segment_source(edl, seg):
 
 
 def segment_audio(edl, seg):
-    """(file, frame offset) a source segment's sound comes from: the recording's M file, else its program file."""
+    """(file, frame offset) a source segment's sound comes from: the recording's M file, else its program file.
+    A recording whose M mic was dead names the camera to hear instead ("sound")."""
     rec = recording_of(edl, seg)
-    f = _file(rec, "M") or _file(rec, "program") or rec["files"][0]
+    f = _file(rec, rec.get("sound") or "M") or _file(rec, "M") or _file(rec, "program") or rec["files"][0]
     return expand(f["path"], edl), int(f.get("offsetFrames", 0))
 
 
