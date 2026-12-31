@@ -230,6 +230,44 @@ def test_portal_side_cameras_the_picture_clearly_contradicts_follow_the_picture(
     assert "set to R in the Portal" in detail and "used it as L" in detail
 
 
+def test_a_swap_completes_when_only_one_side_clearly_shows_the_other_camera(tmp_path):
+    base = speechy(60, seed=8)
+    fs = Files(tmp_path / "src")
+    m = fs.add(audio=clip(base, 1.0, 50), picture=["M"] * 25, role="M")
+    shows_r = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    # 12-09-2026's shares: reads as M on 59% of its frames and L on 41%, never as the R the Portal says
+    shows_l = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 15 + ["L"] * 10, role="R")
+    found = fs.detector(tmp_path / "show").detect([m, shows_r, shows_l])
+    roles = {name: role for name, role, _ in files_of(found.data["recordings"][0])}
+    assert roles == {"01.mov": "M", "02.mov": "R", "03.mov": "L"}
+    assert not found.needs_review
+    used = [d["detail"] for d in found.decisions if d["kind"] == "roles"]
+    assert len(used) == 2 and all("used it as" in d for d in used)
+
+
+def test_a_clash_that_is_not_a_swap_keeps_the_portal_roles(tmp_path):
+    base = speechy(60, seed=9)
+    fs = Files(tmp_path / "src")
+    m = fs.add(audio=clip(base, 1.0, 50), picture=["M"] * 25, role="M")
+    a = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    b = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 24 + ["L"], role="R")     # hardly ever shows L
+    found = fs.detector(tmp_path / "show").detect([m, a, b])
+    roles = {name: role for name, role, _ in files_of(found.data["recordings"][0])}
+    assert roles == {"01.mov": "M", "02.mov": "L", "03.mov": "R"}
+    assert found.needs_review and any("would clash" in d["detail"] for d in found.decisions)
+
+
+def test_a_swap_never_leaves_two_files_on_one_camera(tmp_path):
+    base = speechy(60, seed=10)
+    fs = Files(tmp_path / "src")
+    a = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    b = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 15 + ["L"] * 10, role="R")
+    c = fs.add(audio=clip(base, 1.0, 50), picture=["R"] * 25, role="M")             # also shows R
+    found = fs.detector(tmp_path / "show").detect([a, b, c])
+    roles = [role for _, role, _ in files_of(found.data["recordings"][0])]
+    assert sorted(roles) == ["L", "M", "R"] and found.needs_review
+
+
 def test_a_portal_role_the_picture_only_leans_against_stays(tmp_path):
     base = speechy(60, seed=7)
     fs = Files(tmp_path / "src")

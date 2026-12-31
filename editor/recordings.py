@@ -289,8 +289,12 @@ class Detector:
             if ranking and ranking[0][0] != f.role and prof.share(ranking[0][0]) >= CLEAR_MAJORITY \
                     and shares.get(f.role, 0.0) < CONTRADICTED:
                 proposed[f.cand.local] = (f, ranking[0][0], shares.get(f.role, 0.0))
-        final = {f.cand.local: f.role for f in overridden} | {k: cam for k, (_, cam, _) in proposed.items()}
-        if len(set(final.values())) < len(final):
+        def roles(changes: dict) -> list[str]:
+            return [changes[f.cand.local][1] if f.cand.local in changes else f.role for f in overridden]
+
+        if len(set(roles(proposed))) < len(overridden):
+            proposed = self._complete_swaps(overridden, proposed)
+        if len(set(roles(proposed))) < len(overridden):
             for f, cam, _ in proposed.values():
                 self._flag("roles", f"{f.cand.name} was set to {f.role} in the Portal but shows camera {cam}; "
                                     "kept the Portal's role because the corrected roles would clash")
@@ -299,6 +303,22 @@ class Detector:
             self._decisions.append(_decision("roles", f"{f.cand.name} was set to {f.role} in the Portal but shows "
                                                       f"camera {cam} ({had:.0%} {f.role}); used it as {cam}", False))
             f.role = cam
+
+    def _complete_swaps(self, overridden: list[_File], proposed: dict[Path, tuple[_File, str, float]]
+                        ) -> dict[Path, tuple[_File, str, float]]:
+        """When one file clearly shows the camera another file was given, and that other file never shows its own
+        Portal camera but does show the first one's, the two were swapped: correct both (12-09-2026: Right.mov read
+        as M on 59% of its frames and L on 41%, too weak to be corrected on its own)."""
+        out = dict(proposed)
+        for f, cam, _ in proposed.values():
+            for other in overridden:
+                if other.role != cam:
+                    continue
+                prof = self._profile(other.cand.local)
+                had = dict(prof.camera_ranking()).get(cam, 0.0)
+                if had < CONTRADICTED and prof.share(f.role) >= CAMERA_SHARE:
+                    out[other.cand.local] = (other, f.role, had)
+        return out
 
     def _flag(self, kind: str, detail: str) -> None:
         self._review = True
