@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -62,8 +63,12 @@ def filt(x, af):
 # A mic run too hot at the board records flat tops (11-18-2026: 5-20% of samples at 0 dBFS). adeclip rebuilds them;
 # at its default threshold it skips clipping that dense, t=1 catches it. Two passes with its default 55 ms window
 # rebuild clean speech clipped to 18% flat at 14.5 dB SNR, against 10.5 dB for one 20 ms pass (6% flat: 22.3 vs 17.5).
-DECLIP_PASS = "adeclip=w=55:o=75:a=8:t=1"
+# Windows that overlap by half do better than by 75% (0.3-3 dB on three shows' speech, at 6% and 20%) in half the time.
+DECLIP_PASS = "adeclip=w=55:o=50:a=8:t=1"
 DECLIP = f"{DECLIP_PASS},{DECLIP_PASS}"
+DECLIP_HOP = 1320          # samples between adeclip's windows (55 ms, half overlapping, at 48 kHz)
+DECLIP_PIECE, DECLIP_MARGIN = 72 * DECLIP_HOP, 8 * DECLIP_HOP       # about 2 s, with 0.2 s either side
+DECLIP_WORKERS = 8         # more don't help: the slower cores add nothing
 DECLIP_MIN_PCT = 0.05      # under this, a few flat samples are chance; leave the audio alone
 HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
 
@@ -93,6 +98,16 @@ def denoise(x):
     chain = (f"{HIGHPASS},apad=pad_len={RNNOISE_DELAY},arnndn=m={filter_path(RNNOISE_MODEL)},"
              f"atrim=start_sample={RNNOISE_DELAY},asetpts=PTS-STARTPTS")
     return fit(filt(x, chain), len(x))
+
+
+def declip(x):
+    """DECLIP over x, in pieces side by side: adeclip uses one core and is slow on dense clipping (several seconds
+    per second of sound). Pieces start on its window grid with a margin that is thrown away, so the result is the same to the sample."""
+    def piece(a):
+        start = max(0, a - DECLIP_MARGIN)
+        return filt(x[start:a + DECLIP_PIECE + DECLIP_MARGIN], DECLIP)[a - start:a - start + DECLIP_PIECE]
+    with ThreadPoolExecutor(min(DECLIP_WORKERS, os.cpu_count() or 1)) as pool:
+        return np.concatenate(list(pool.map(piece, range(0, len(x), DECLIP_PIECE))))
 
 
 def clipped_pct(x):
@@ -199,7 +214,7 @@ def main():
             clipped = clipped_pct(raw)
             declipped = clipped >= DECLIP_MIN_PCT
             if declipped:
-                raw = filt(raw, DECLIP)
+                raw = declip(raw)
             raw = denoise(raw)
             x, trim = level_speech(raw, cfg["dialogue_lufs"], cfg["peak_dbfs"])
         else:

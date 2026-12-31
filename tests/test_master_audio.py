@@ -147,6 +147,19 @@ def test_heavy_clipping_is_rebuilt_close_to_the_original():
     assert 10 * np.log10((ref @ ref) / (err @ err)) >= 17
 
 
+def test_declipping_in_pieces_gives_the_same_sound_as_in_one_go(monkeypatch):
+    """11-18-2026: one pass over each take took 12 minutes of a show with hot mics. Pieces run side by side."""
+    sys.path.insert(0, str(SCRIPT.parent))
+    import master_audio
+    x = stereo(np.clip(voiced(4.3, 1.0) / 0.8, -1, 1))
+    whole = master_audio.filt(x, master_audio.DECLIP)
+    lengths, filt = [], master_audio.filt
+    monkeypatch.setattr(master_audio, "filt", lambda part, af: lengths.append(len(part)) or filt(part, af))
+    pieces = master_audio.declip(x)
+    assert len(lengths) == 3 and max(lengths) < len(x)
+    assert np.array_equal(pieces, whole)
+
+
 def test_clean_anchor_audio_is_left_alone(mastered):
     _, levels, _ = mastered
     for seg in ("open", "throw"):
