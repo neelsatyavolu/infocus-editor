@@ -288,19 +288,26 @@ def audio(path, adir):
     return wav, live
 
 
+QUIETER_DB = 10                 # speech dips about this far under its loud parts
+
+
 def speech_runs(wav):
     x, sr = sf.read(wav)
     hop = sr // 20
     e = np.array([np.sqrt(np.mean(x[i:i + hop] ** 2)) for i in range(0, len(x) - hop, hop)])
     db = 20 * np.log10(e + 1e-9)
     room = db[db > -90]                                      # muted stretches are digital silence, not the room's noise
-    thr = np.percentile(room if len(room) else db, 10) + 14
+    room = room if len(room) else db
+    thr = np.percentile(room, 10) + 14
+    if len(room) < len(db):                                  # muted between the lines: what's left may be all speech
+        thr = min(thr, np.percentile(room, 90) - QUIETER_DB)
     runs = []
     for a, b in windows(db > thr, min_len=3, max_gap=6):
         runs.append((round(a / 20, 2), round((b + 1) / 20, 2)))
     return runs
 
 
+SHORTEST_S = 0.05               # a line of the transcript never gets less time than this
 SEAM_APART_S = 1.5              # two chunks time the same word at most this far apart
 
 
@@ -338,18 +345,36 @@ def join_chunks(before, after, start, overlap):
     run = shared_words(tail, head)
     if not run:
         mid = start + overlap / 2
-        return [ln for ln in before if ln[0] < mid] + [ln for ln in after if ln[0] >= mid or ln[1] > start + overlap]
+        kept = [ln for ln in before if ln[0] < mid]
+        return kept + [ln for ln in after if (ln[0] >= mid or ln[1] > start + overlap) and not any(same_line(ln, k) for k in kept)]
     i, j, n = run
     (la, wa, _, _), (lb, wb, _, _) = tail[i + n - 1], head[j + n - 1]
     (a0, a1, a_text), (b0, b1, b_text) = before[la], after[lb]
     a_words, b_words = a_text.split(), b_text.split()
     kept, rest = a_words[:wa + 1], b_words[wb + 1:]
     a_end = a0 + (a1 - a0) * len(kept) / len(a_words)
-    b_start = min(max(a_end, b0 + (b1 - b0) * (wb + 1) / len(b_words)), b1)
-    joined = before[:la] + [(a0, round(a_end, 2), " ".join(kept))]
-    if rest:
-        joined.append((round(b_start, 2), b1, " ".join(rest)))
-    return joined + after[lb + 1:]
+    b_start = max(a_end, b0 + (b1 - b0) * (wb + 1) / len(b_words))
+    joined, later = before[:la], after[lb + 1:]
+    if rest and b_start < b1:
+        joined += [(a0, round(a_end, 2), " ".join(kept)), (round(b_start, 2), b1, " ".join(rest))]
+    else:
+        joined.append((a0, round(a_end, 2), " ".join(kept + rest)))
+    if not rest and wa == len(a_words) - 1:                  # lines only the earlier chunk heard, before the next one
+        heard = {w for _, _, w, _ in head}
+        joined += [ln for ln in before[la + 1:] if (not later or ln[1] <= later[0][0])
+                   and not all(w in heard for _, _, w, _ in timed_words([ln]))]
+    if later and later[0][0] < joined[-1][1]:                # the chunks time a word differently: keep the lines in order
+        p0, _, p_text = joined[-1]
+        n0, n1, n_text = later[0]
+        n0 = max(n0, round(p0 + SHORTEST_S, 2))
+        joined[-1], later = (p0, n0, p_text), [(n0, max(n1, round(n0 + SHORTEST_S, 2)), n_text), *later[1:]]
+    return joined + later
+
+
+def same_line(a, b):
+    """Two lines with the same words at the same time: one line both chunks heard."""
+    plain = [[w for _, _, w, _ in timed_words([ln])] for ln in (a, b)]
+    return plain[0] == plain[1] and a[0] < b[1] and b[0] < a[1]
 
 
 def srt_lines(path, offset=0.0):

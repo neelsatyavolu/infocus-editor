@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edl_check  # noqa: E402
 from common import (SCRIPTS, card_file, card_segments, expand, foreground_file, load_edl, overlay_file,  # noqa: E402
                     package_dir, recomposite_file, recomposite_on, recomposited_takes, segment_audio, segment_source,
-                    slate_file, stale_takes, theme_name)
+                    slate_file, take_signature, theme_name)
 from progress import write_status  # noqa: E402
 
 FOREGROUNDS = 3                               # anchor mattes made side by side
@@ -108,8 +108,19 @@ class Steps:
 
 # ---------- the steps ----------
 
+def version(path):
+    """Changes when a file is replaced under the same name (the intros and the Graphics Source update in place)."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return [info.st_size, info.st_mtime_ns]
+
+
 def graphics(steps, edl):
-    look = [package_dir(edl), theme_name(edl), edl["fps"]]
+    source = os.path.join(package_dir(edl), "_Working Files", "Graphics Source")
+    look = [package_dir(edl), theme_name(edl), edl["fps"], version(os.path.join(source, ".graphics-version")),
+            version(os.path.join(source, "graphics.html"))]
     want = {}
     for seg in card_segments(edl):
         want[seg["id"]] = (signature("card", look, seg["card"], image_version(edl, seg), seg["out"] - seg["in"]), card_file(steps.show, seg))
@@ -145,22 +156,23 @@ def foregrounds(steps, edl, segs):
 
 
 def recomposite(steps, edl):
-    takes = [s["id"] for s in edl["segments"] if s["kind"] == "source"]
-    if not (steps.show / "Recomposite" / "plan.json").exists():
-        steps.script("recomposite.py", steps.show)
-    else:
-        redone = recomposited_takes(steps.show, edl)
-        missing = {s["id"] for s in edl["segments"] if s["id"] in redone
-                   and not os.path.exists(recomposite_file(steps.show, s))}
-        todo = [i for i in takes if i in {t for t, _ in stale_takes(steps.show, edl)} | missing]
-        if todo:
-            steps.script("recomposite.py", steps.show, *([] if len(todo) == len(takes) else ["--only", ",".join(todo)]))
+    want = {s["id"]: signature("set", take_signature(steps.show, edl, s)) for s in edl["segments"] if s["kind"] == "source"}
+    plan, redone = read(steps.show / "Recomposite" / "plan.json"), recomposited_takes(steps.show, edl)
+    todo = [s["id"] for s in edl["segments"] if s["id"] in want and not (
+        plan and steps.done(f"set {s['id']}", want[s["id"]], *([recomposite_file(steps.show, s)] if s["id"] in redone else [])))]
+    if todo:
+        every = len(todo) == len(want) or not plan or plan.get("abandoned")    # one take alone can't join a pass given up on
+        todo = list(want) if every else todo
+        steps.forget(*(f"set {i}" for i in todo))
+        steps.script("recomposite.py", steps.show, *([] if every else ["--only", ",".join(todo)]))
+        steps.remember({f"set {i}": want[i] for i in todo})
     kept = recomposited_takes(steps.show, edl)
     foregrounds(steps, edl, [s for s in card_segments(edl) if s["id"] not in kept])
 
 
 def audio(steps, edl):
     parts = [[s["id"], s["kind"], s.get("in"), s.get("out"), s.get("path"), s.get("audio"),
+              version(expand(s["path"], edl)) if s["kind"] == "file" else None,
               segment_audio(edl, s) if s["kind"] == "source" else None] for s in edl["segments"]]
     sig = signature("audio", parts, edl.get("audio"), edl["fps"], package_dir(edl))
     if not steps.done("audio", sig, steps.show / "Audio" / "levels.json"):
@@ -176,7 +188,7 @@ def pictures(steps, edl):
 
 
 def build(steps, edl, brief):
-    made = {k: v for k, v in steps.made.items() if k.split()[0] in ("graphic", "foreground", "audio")}
+    made = {k: v for k, v in steps.made.items() if k.split()[0] in ("graphic", "foreground", "audio", "set")}
     plan = steps.show / "Recomposite" / "plan.json"
     fixes = sorted((str(p), p.stat().st_mtime) for p in (steps.show / "Graphics" / "fixes").glob("*"))
     sig = signature("build", edl, brief["output"], made, plan.stat().st_mtime if plan.exists() else None, fixes)
@@ -281,6 +293,7 @@ def not_made(show, why):
 
 def produce_show(job, brief, run, anyway):
     show, started = Path(brief["showDir"]), time.monotonic()
+    not_made(show, "the run was stopped")
     problems = edl_check.check(str(show), anyway)
     if problems:
         print("Fix edl.json first (nothing was rendered):")
@@ -288,7 +301,6 @@ def produce_show(job, brief, run, anyway):
             print(f"- {p['rule']}: {p['detail']}")
         not_made(show, problems[0]["detail"])
         return 1
-    not_made(show, "the run was stopped")
     edl = load_edl(show)
     os.environ.update(INFOCUS_PACKAGE=package_dir(edl), INFOCUS_THEME=theme_name(edl))
     steps = Steps(show, run)

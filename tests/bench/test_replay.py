@@ -3,6 +3,8 @@ import json
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from bench.replay import newest_bundle, rebuild, relocate
 
 
@@ -56,3 +58,32 @@ def test_the_newest_bundle_is_picked_by_its_time_not_its_name(tmp_path):
 
 def test_relocate_only_swaps_whole_path_prefixes():
     assert relocate({"a": ["/x/job/s", "/x/job2/s"]}, [("/x/job", "/y")]) == {"a": ["/y/s", "/x/job2/s"]}
+
+
+def test_ignored_sources_dont_take_a_number(tmp_path):
+    show = corpus_show(tmp_path)
+    (show / "bench/claim.json").write_text(json.dumps({"brief": {"sources": [
+        {"path": "Shows/Left.mov", "role": "ignore"}, {"path": "Shows/Center.mov", "role": "auto"}]}}))
+    job = rebuild(show, tmp_path / "out", tmp_path / "pkg", lambda p: None)
+    assert (job / "src/01.mov").resolve().name == "Center.mov" and not (job / "src/02.mov").exists()
+
+
+def test_it_never_replaces_the_show_it_reads(tmp_path):
+    show = corpus_show(tmp_path)
+    with pytest.raises(ValueError, match="corpus"):
+        rebuild(show, show.parent, tmp_path / "pkg", lambda p: None)
+    assert (show / "recordings/Left.mov").exists()
+
+
+def test_links_work_from_a_relative_corpus(tmp_path, monkeypatch):
+    corpus_show(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    job = rebuild(Path("corpus/2026-01-02"), Path("out"), tmp_path / "pkg", lambda p: None)
+    assert (job / "src/01.mov").exists() and (job / "packages/01-x.mp4").exists()
+
+
+def test_a_bundle_from_a_run_with_no_edit_is_refused(tmp_path):
+    show = corpus_show(tmp_path)
+    bundle(show / "debug" / "j1-v2-zzz.tar.gz", {"brief.json": {"showDir": "/a/show", "packageDir": "/p"}})
+    with pytest.raises(FileNotFoundError, match="edl.json"):
+        rebuild(show, tmp_path / "out", tmp_path / "pkg", lambda p: None)

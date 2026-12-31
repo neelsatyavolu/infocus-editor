@@ -274,3 +274,98 @@ def test_a_card_on_the_two_shot_is_refused(job):
     edit(job, lambda e: e["segments"][1].update(card={"title": "Hello"}))
     fake = Fake(job)
     assert produce.produce(job, fake) == 1 and not fake.calls
+
+
+def test_a_crash_in_the_cut_list_check_cant_be_finished_as_a_pass(job, monkeypatch):
+    produce.produce(job, run=Fake(job))
+    monkeypatch.setattr(produce.edl_check, "check", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        produce.produce(job, run=Fake(job))
+    assert json.loads((job / "show/check/produce.json").read_text())["pass"] is False
+
+
+def test_new_graphics_templates_remake_the_graphics(job):
+    produce.produce(job, run=Fake(job))
+    source = Path(json.loads((job / "show/edl.json").read_text())["package"]) / "_Working Files/Graphics Source"
+    source.mkdir(parents=True)
+    (source / ".graphics-version").write_text("abc123")
+    fake = Fake(job)
+    produce.produce(job, run=fake)
+    assert "render_graphics" in fake.names() and "build_ffmpeg" in fake.names()
+
+
+def test_a_new_intro_under_the_same_name_remakes_the_sound_and_the_video(job):
+    produce.produce(job, run=Fake(job))
+    intro = Path(INTRO.replace("{PACKAGE}", json.loads((job / "show/edl.json").read_text())["package"]))
+    intro.write_text("new music")
+    fake = Fake(job)
+    produce.produce(job, run=fake)
+    assert "master_audio" in fake.names() and "build_ffmpeg" in fake.names()
+
+
+class Set(Fake):
+    """A Fake whose recomposite.py writes clips and a plan, like the real one; `stop` dies before the plan."""
+
+    def __init__(self, job, stop=False, abandoned=None):
+        super().__init__(job)
+        self.stop, self.abandoned = stop, abandoned
+
+    def __call__(self, cmd, log):
+        code = super().__call__(cmd, log)
+        if self.calls[-1][0] == "recomposite":
+            from common import take_signature
+            edl = json.loads((self.show / "edl.json").read_text())
+            only = self.calls[-1][1]
+            path = self.show / "Recomposite/plan.json"
+            old = json.loads(path.read_text())["takes"] if only and path.exists() else []
+            ids = only.split(",") if only else None
+            takes = [s for s in edl["segments"] if s["kind"] == "source" and (ids is None or s["id"] in ids)]
+            for s in takes:
+                self.touch(f"Recomposite/{s['id']} - Recomposite.mov")
+            if self.stop:
+                Path(log).parent.mkdir(parents=True, exist_ok=True)
+                Path(log).write_text("killed")
+                return 1
+            status = "fallback" if self.abandoned else "recomposited"
+            self.touch("Recomposite/plan.json", json.dumps({"abandoned": self.abandoned, "takes": [
+                t for t in old if t["id"] not in {s["id"] for s in takes}] + [
+                {"id": s["id"], "status": status, "source": take_signature(str(self.show), edl, s)} for s in takes]}))
+        return code
+
+
+def recomposited(job, **kw):
+    fake = Set(job, **kw)
+    produce.produce(job, run=fake)
+    return [only for name, only in fake.calls if name == "recomposite"]
+
+
+def test_set_takes_are_made_once_and_only_the_changed_one_again(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    assert recomposited(job) == [None]
+    assert recomposited(job) == []
+    edit(job, lambda e: e["segments"][1].update(seat={"scale": 1.0, "x": 0, "y": 5}))
+    assert recomposited(job) == ["open"]
+
+
+def test_a_set_take_whose_run_died_is_made_again_even_when_the_change_is_undone(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    recomposited(job)
+    edit(job, lambda e: e["segments"][1].update(seat={"scale": 1.0, "x": 0, "y": 5}))
+    recomposited(job, stop=True)
+    edit(job, lambda e: e["segments"][1].pop("seat"))
+    assert recomposited(job) == ["open"]
+
+
+def test_set_takes_are_made_again_after_an_editor_update(job, monkeypatch):
+    edit(job, lambda e: e.update(recomposite=True))
+    recomposited(job)
+    monkeypatch.setattr(produce, "scripts_version", lambda: "newer")
+    assert recomposited(job) == [None]
+
+
+def test_a_set_pass_given_up_on_is_tried_again_only_when_something_changed(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    assert recomposited(job, abandoned="too slow") == [None]
+    assert recomposited(job) == []
+    edit(job, lambda e: e["segments"][1].update(seat={"scale": 1.0, "x": 0, "y": 5}))
+    assert recomposited(job) == [None]                        # all of it: one take alone can't join a pass given up on

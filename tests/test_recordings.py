@@ -454,6 +454,15 @@ def test_a_centre_camera_with_a_dead_mic_joins_its_recording_and_borrows_the_sou
     assert found.needs_review and any("no sound" in d["detail"] for d in found.decisions if d["flagged"])
 
 
+def test_of_two_program_exports_the_one_with_sound_is_kept(tmp_path):
+    files = Files(tmp_path / "in")
+    silent = files.add(audio=None, seconds=50.2, name="silent.mov", role="program")
+    heard = files.add(audio=speechy(50, 1), name="heard.mov", role="program")
+    found = files.detector(tmp_path / "show").detect([silent, heard])
+    rec, = found.data["recordings"]
+    assert [Path(f["path"]).name for f in rec["files"]] == [heard.local.name]
+
+
 def test_a_silent_file_of_another_length_stays_apart(tmp_path):
     files = Files(tmp_path / "in")
     found = files.detector(tmp_path / "show").detect([files.add(audio=None, seconds=80, picture=("M",) * 20),

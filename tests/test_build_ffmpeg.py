@@ -233,7 +233,7 @@ def fidelity(tmp_path_factory):
     # the reference opens with the intro the package had then, so cut that one out of it
     intro, ref = d / "InFocus Intro 2026.mp4", json.loads((V4 / "layout.json").read_text())["segments"][0]
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(V4 / "render.mp4"), "-frames:v", str(ref["rec_out"]),
-                    "-an", "-c:v", "h264_videotoolbox", "-b:v", "60M", str(intro)], check=True)
+                    "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "10", str(intro)], check=True)
     edl = json.loads((V4 / "edl.json").read_text())
     edl["segments"][0]["path"] = str(intro)
     (d / "edl.json").write_text(json.dumps(edl))

@@ -317,7 +317,7 @@ def main(argv: list[str] | None = None) -> None:
     rp = sub.add_parser("run", help="run the editor on corpus shows (counts against the run budget)")
     rp.add_argument("--set", required=True, help="name of the run set, e.g. baseline")
     rp.add_argument("--shows", default="dev", help="dev, held_out, rest, all, or comma-separated dates")
-    rp.add_argument("--setup", default="sol-medium", help="sol-low, sol-medium, or both comma-separated")
+    rp.add_argument("--setup", default="sol-low", help="sol-low, sol-medium, or both comma-separated")
     rp.add_argument("--repeat", type=int, default=1)
     rp.add_argument("--retry", action="store_true", help="run again the runs that didn't reach review")
     rp.add_argument("--over-budget", action="store_true", help="allow runs past 110 (never past 130)")
@@ -326,7 +326,7 @@ def main(argv: list[str] | None = None) -> None:
     rep = sub.add_parser("report", help="score a run set; optionally save it as the baseline or gate it")
     rep.add_argument("--set", required=True)
     rep.add_argument("--save-baseline", action="store_true", help="save this set's non-held-out first runs")
-    rep.add_argument("--setup", default="sol-medium", help="the setup the baseline and the gate use")
+    rep.add_argument("--setup", default="sol-low", help="the setup the baseline and the gate use")
     rep.add_argument("--against", action="store_true", help="apply the ship gate against runs/baseline.json "
                      "(a show's latest repeat counts: re-run one with --shows <date> --repeat 2)")
     rep.set_defaults(func=cmd_report)

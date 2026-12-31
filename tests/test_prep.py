@@ -103,9 +103,21 @@ def test_a_failed_analysis_is_reported_with_the_command_and_the_rest_still_runs(
 
 def test_a_second_run_keeps_a_finished_analysis(job):
     prep.prep(job, run=runner([]), green=lambda recs: False)
-    for rid, name in (("r1", "multicam.json"), ("r2", "analysis.json")):
+    for rid, name, text in (("r1", "multicam.json", "multicam.md"), ("r2", "analysis.json", "report.md")):
         (job / f"show/analysis/{rid}").mkdir(parents=True, exist_ok=True)
         (job / f"show/analysis/{rid}/{name}").write_text("{}")
+        (job / f"show/analysis/{rid}/{text}").write_text("done")
     calls = []
     prep.prep(job, run=runner(calls), green=lambda recs: False)
     assert "analyze" not in [n for n, _ in calls] and "analyze_cameras" not in [n for n, _ in calls]
+
+
+@pytest.mark.parametrize("data, text", [("{", "done"), ("{}", None)])
+def test_an_analysis_that_was_cut_off_is_done_again(job, data, text):
+    (job / "show/analysis/r2").mkdir(parents=True)
+    (job / "show/analysis/r2/analysis.json").write_text(data)
+    if text:
+        (job / "show/analysis/r2/report.md").write_text(text)
+    calls = []
+    prep.prep(job, run=runner(calls), green=lambda recs: False)
+    assert "analyze" in [n for n, _ in calls]

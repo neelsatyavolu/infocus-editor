@@ -23,9 +23,27 @@ def problem(detail, rule="edl"):
     return {"rule": rule, "detail": detail}
 
 
+NEEDS = {"source": {"cam": str, "in": int, "out": int}, "file": {"path": str}, "placeholder": {}}
+
+
+def lacking(item, needs):
+    """The fields of `needs` ({name: type}) that `item` doesn't have, or has as something else."""
+    return [k for k, kind in needs.items() if not isinstance(item.get(k), kind) or isinstance(item.get(k), bool)]
+
+
 def structure(edl):
-    """Missing files, unknown recordings and cameras, repeated ids, empty takes: anything the later rules assume."""
+    """Missing fields and files, unknown recordings and cameras, repeated ids, empty takes: anything the later rules
+    assume."""
+    if not isinstance(edl.get("segments"), list) or not edl.get("fps"):
+        return [problem("edl.json needs `fps` and a list of `segments`")]
     out, seen = [], set()
+    for item, needs in ([(s, NEEDS.get(s.get("kind"), {})) for s in edl["segments"]]
+                        + [(o, {"at": int}) for o in edl.get("overlays", [])]):
+        gone = lacking(item, needs)
+        if gone:
+            out.append(problem(f"{item.get('id')!r} needs `{'`, `'.join(gone)}`"))
+    if out:
+        return out
     for item in edl["segments"] + edl.get("overlays", []):
         if item.get("id") in seen or not item.get("id"):
             out.append(problem(f"id {item.get('id')!r} is missing or used twice: every segment and overlay needs its own"))
@@ -80,16 +98,17 @@ def camera_slivers(edl, analysis):
     out, shots, takes = [], analysis.get("shots", []), source_segments(edl)
     cuts = [(a["cam"], b["cam"], b["start"]) for a, b in zip(shots, shots[1:])
             if a["cam"] != b["cam"] and {a["cam"], b["cam"]} <= CAMS]
-    starts = {s["in"]: s["id"] for s in takes}
-    ends = {s["out"]: s["id"] for s in takes}
+    segs = edl["segments"]
+    before = {id(b): a for a, b in zip(segs, segs[1:]) if a["kind"] == b["kind"] == "source" and a["out"] == b["in"]}
+    after = {id(a): b for a, b in zip(segs, segs[1:]) if id(b) in before}
     for old, new, cut in cuts:
         for s in takes:
             if 0 < cut - s["in"] <= SLIVER:
-                use = f"in {cut}" if s["in"] not in ends else both(ends[s["in"]], s["id"], cut)
+                use = f"in {cut}" if id(s) not in before else both(before[id(s)]["id"], s["id"], cut)
                 out.append(problem(f"take '{s['id']}' starts {cut - s['in']} frame(s) before the switcher cut from "
                                    f"{old} to {new}: use {use}"))
             if 0 < s["out"] - cut <= SLIVER:
-                use = f"out {cut}" if s["out"] not in starts else both(s["id"], starts[s["out"]], cut)
+                use = f"out {cut}" if id(s) not in after else both(s["id"], after[id(s)]["id"], cut)
                 out.append(problem(f"take '{s['id']}' ends {s['out'] - cut} frame(s) after the switcher cut from "
                                    f"{old} to {new}: use {use}"))
     return out

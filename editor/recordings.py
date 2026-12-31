@@ -387,7 +387,7 @@ class Detector:
 
     def _recording(self, files: list[_File], members: list[int], weakest: float) -> dict[str, Any]:
         group = [files[i] for i in members]
-        program_files = [f for f in group if f.role == "program"]
+        program_files = sorted((f for f in group if f.role == "program"), key=lambda f: f.env is None)  # heard ones first
         for extra in program_files[1:]:  # the same recording exported twice: keep the first
             self._skip(extra.cand, f"another export of the same recording as {program_files[0].cand.name}", False)
             group.remove(extra)

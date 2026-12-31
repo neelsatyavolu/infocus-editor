@@ -141,6 +141,7 @@ async def test_update_runs_before_claiming_and_restarts_on_success():
         return UpdateResult("updated", "v0.2.0", "Updated to v0.2.0.")
 
     w = worker(portal, lambda c, e: None, update=update)
+    await w.heartbeat_once()
     try:
         await w.step()
     except RestartForUpdate:
@@ -163,6 +164,7 @@ async def test_never_updates_mid_job():
         return "REVIEW"
 
     w = worker(portal, job, update=update)
+    await w.heartbeat_once()
     w._update_at = 0.0  # pretend the start-up check just ran
     w._s = LoopSettings(heartbeat_s=0.01, poll_s=0.01, doctor_s=1000, housekeeping_s=1000, update_s=0)
     await w.step()
@@ -206,6 +208,25 @@ async def test_the_first_update_check_already_knows_the_portals_pin():
     await asyncio.sleep(0.3)
     task.cancel()
     assert seen and seen[0] == "v0.3.0-rc.1"
+
+
+async def test_no_update_check_until_the_portal_has_answered_or_an_hour_has_passed():
+    """With no answer the pin isn't known, and the newest release could be the one the pin is there to avoid. But a
+    release that broke the heartbeat has to be able to update itself away."""
+    portal, seen, now = FakePortal(), [], [0.0]
+
+    def update(target, problems):
+        seen.append(target)
+        return UpdateResult("current", target)
+
+    w = worker(portal, lambda c, e: None, update=update)
+    w._clock = lambda: now[0]
+    w._started = 0.0
+    await w.maybe_update()
+    assert seen == []
+    now[0] = 3601.0
+    await w.maybe_update()
+    assert seen == [None]
 
 
 def test_restart_for_update_exits_with_the_update_code(monkeypatch):

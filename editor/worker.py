@@ -19,6 +19,9 @@ log = logging.getLogger("editor")
 UNLINKED = "This Mac isn't linked to the Portal — open InFocus Editor Setup and choose Link again."
 STANDBY = "Linked, standby (another machine is active)."
 
+UNHEARD_S = 3600  # with no answer from the Portal for this long, update without knowing the version pin
+
+
 
 class RestartRequested(Exception):
     """The Portal asked for a restart (or a repair finished): exit and let launchd start us again."""
@@ -84,6 +87,8 @@ class Worker:
         self._packages_at = float("-inf")
         self._intros_at = float("-inf")
         self._update_at = float("-inf")
+        self._started = clock()
+        self._heard = False  # whether the Portal has answered a heartbeat, so the version pin is known
         self.busy = False
         self.current: tuple[str, asyncio.Event] | None = None
         self.target_version: str | None = None
@@ -159,6 +164,7 @@ class Worker:
         if reply.active != self.active:
             log.info("%s", "This Mac is the active editor." if reply.active else STANDBY)
         self.active = reply.active
+        self._heard = True
         if reply.target_version != self.target_version:
             self.target_version = reply.target_version
             self._update_at = float("-inf")  # a new pin is checked at the next idle moment
@@ -305,6 +311,8 @@ class Worker:
     async def maybe_update(self) -> None:
         """Only ever called between jobs. Raises RestartForUpdate after a successful update."""
         if self._update is None or self.busy or self._clock() - self._update_at < self._s.update_s:
+            return
+        if not self._heard and self._clock() - self._started < UNHEARD_S:
             return
         self._update_at = self._clock()
         result = await asyncio.to_thread(self._update, self.target_version, self.health.problems)

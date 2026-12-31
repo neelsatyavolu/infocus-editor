@@ -35,3 +35,20 @@ def test_two_takes_that_meet_just_before_the_cut_both_move():
 def test_two_takes_that_meet_just_after_the_cut_both_move():
     problems = said((300, 1044), (1044, 1400))
     assert len(problems) == 1 and "out 1043 for 't0' and in 1043 for 't1'" in problems[0]
+
+
+def test_the_take_next_to_it_in_the_show_moves_not_another_with_the_same_frame():
+    problems = said((300, 1042), (1042, 1400), (300, 1042))
+    assert any("out 1043 for 't0' and in 1043 for 't1'" in p for p in problems)
+    assert not any("'t2' and in" in p for p in problems)
+
+
+def test_a_cut_list_with_something_missing_is_named_not_a_crash(tmp_path):
+    import json
+    (tmp_path / "f.mov").touch()
+    rec = {"id": "r1", "kind": "program", "frames": 9, "files": [{"path": str(tmp_path / "f.mov"), "role": "program", "offsetFrames": 0}]}
+    for edl, said_ in [({}, "segments"), ({"segments": [{"id": "intro", "kind": "file"}]}, "path"),
+                       ({"segments": [{"id": "a", "kind": "source", "cam": "M", "in": 3}]}, "out"),
+                       ({"segments": [], "overlays": [{"id": "dual"}]}, "at")]:
+        (tmp_path / "edl.json").write_text(json.dumps({"fps": "60000/1001", "recordings": [rec], **edl}))
+        assert any(said_ in p["detail"] for p in edl_check.check(str(tmp_path))), edl

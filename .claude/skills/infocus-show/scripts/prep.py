@@ -113,6 +113,16 @@ def report(brief, recs, theme, note, recomposite, green, failed, media):
     return "\n".join(lines) + "\n"
 
 
+def analyzed_already(folder, kind):
+    """Whether an earlier run finished this recording's analysis: the report is written last, after whole JSON."""
+    _, data, text = REPORTS[kind]
+    try:
+        json.loads((folder / data).read_text())
+    except (OSError, ValueError):
+        return False
+    return (folder / text).exists()
+
+
 def prep(job, run=run_script, green=is_green_show):
     job = Path(job)
     brief = json.loads((job / "brief.json").read_text())
@@ -130,7 +140,7 @@ def prep(job, run=run_script, green=is_green_show):
         return Path(log).read_text(errors="replace").strip()
 
     def analyses():                                       # two at a time: they share the GPU and whisper
-        todo = [rec for rec in recs if not (show / "analysis" / rec["id"] / REPORTS[rec["kind"]][1]).exists()]
+        todo = [rec for rec in recs if not analyzed_already(show / "analysis" / rec["id"], rec["kind"])]
         with ThreadPoolExecutor(2) as pair:
             list(pair.map(lambda rec: step(analyze_command(brief, rec), f"analyze-{rec['id']}"), todo))
 

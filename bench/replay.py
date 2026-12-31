@@ -53,24 +53,31 @@ def without_missing_media(edl: dict[str, Any], stand_in: Callable[[Path], Any]) 
 
 def _link(target: Path, link: Path) -> None:
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(target)
+    link.symlink_to(target.resolve())
 
 
 def rebuild(show: Path, out: Path, package: Path, stand_in: Callable[[Path], Any]) -> Path:
     """Write the replay job for one corpus show and return its folder (an earlier one is replaced)."""
-    job = out / show.name
+    show, job = show.resolve(), (out / show.name).resolve()
+    if job == show or job in show.parents or show in job.parents:
+        raise ValueError(f"--out {out} is the corpus itself: rebuilding there would delete the show's recordings")
+    bundled = newest_bundle(show)
+    with tarfile.open(bundled) as t:
+        if not {"brief.json", "show/edl.json"} <= set(t.getnames()):
+            raise FileNotFoundError(f"{bundled.name} has no brief.json or show/edl.json: that run never made an edit")
     if job.exists():
         shutil.rmtree(job)
     (job / "show").mkdir(parents=True)
     (job / "out").mkdir()
-    with tarfile.open(newest_bundle(show)) as t:
+    with tarfile.open(bundled) as t:
         files = {n: json.loads(t.extractfile(n).read()) for n in t.getnames()
                  if n.endswith(".json") and (n == "brief.json" or n.startswith("show/"))
                  and "/check/" not in n and "layout" not in n}
     brief = files["brief.json"]
     moves = [(str(Path(brief["showDir"]).parent), str(job)), (brief["packageDir"], str(package))]
     claim = json.loads((show / "bench" / "claim.json").read_text())
-    for i, src in enumerate(claim["brief"]["sources"], 1):
+    used = [s for s in claim["brief"]["sources"] if s.get("role") != "ignore"]       # as the editor numbers its downloads
+    for i, src in enumerate(used, 1):
         name = os.path.basename(src["path"])
         _link(show / "recordings" / name, job / "src" / f"{i:02d}{Path(name).suffix.lower()}")
     for p in sorted((show / "packages").glob("*")):

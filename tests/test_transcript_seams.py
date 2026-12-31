@@ -80,3 +80,27 @@ def test_a_line_that_runs_past_the_overlap_is_kept_when_the_chunks_disagree():
     joined = join([(118.4, 124.0, "what it was. Wait I think I do")],
                   [(120.0, 133.2, "Thank you both, that does it for today's show.")])
     assert words(joined).endswith("Thank you both, that does it for today's show.")
+
+
+def ordered(lines):
+    return all(a < b for a, b, _ in lines) and all(p[0] <= n[0] for p, n in zip(lines, lines[1:]))
+
+
+def test_new_words_never_get_an_empty_moment():
+    joined = join([(121.0, 124.0, "Welcome to our show")], [(122.7, 123.8, "our show today")])
+    assert words(joined) == "Welcome to our show today" and ordered(joined)
+
+
+def test_a_short_line_both_chunks_heard_is_kept_once():
+    assert words(join([(121.8, 123.95, "No.")], [(121.9, 124.1, "No.")])) == "No."
+
+
+def test_a_line_only_the_earlier_chunk_heard_is_kept():
+    joined = join([(120.5, 121.3, "Welcome back"), (121.4, 121.9, "Remember Friday.")],
+                  [(120.5, 121.3, "Welcome back"), (124.5, 125.5, "Next story.")])
+    assert words(joined) == "Welcome back Remember Friday. Next story."
+
+
+def test_lines_stay_in_order_when_the_chunks_time_a_word_differently():
+    joined = join([(122.9, 124.0, "today")], [(121.5, 122.0, "today"), (122.0, 123.0, "tomorrow")])
+    assert words(joined) == "today tomorrow" and ordered(joined)
