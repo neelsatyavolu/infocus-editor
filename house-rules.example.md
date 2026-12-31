@@ -6,7 +6,7 @@ Producers edit the live rules in the Portal (Automatic editing → Editor settin
 
 1. **Fresh graphics, every show.** Replace every burned-in graphic with a fresh 2026-package render: TV cards, name bars and dual thirds, the Follow card, and any logo or graphic fired by mistake. Cut the switcher's intro, logo card and end card, and use the show's look's own intro (the one picked on the Portal) and outro.
 2. **Every segment peaks at −6 dBFS.** That includes anchors, throws, packages, intro and outro. Anchor dialogue is levelled to about −16 LUFS first, every anchor segment within 3 dB of the others.
-3. **Names use the spelling the Portal gives** (`brief.anchors`), even when the filmed graphic used a nickname or a short form.
+3. **Names are full names, spelled as on the class roster** (`brief.roster`), even when the Portal's schedule (`brief.anchors`) or the filmed graphic has a nickname or only a first name.
 4. **Fix obvious typos on filmed cards** (a missing letter, a doubled word). Keep every other word exactly as filmed.
 5. **Takes:** keep the last complete, clean read of each segment. Keep live announcement runs as they aired, including the switcher's cuts. When two reads are equally good, use the later one.
 6. **Full-screen flash with speech under it:** cut the flash and cover what's left with a held two-shot frame (`fixups.py hold`). Never drop words.

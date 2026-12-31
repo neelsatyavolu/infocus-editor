@@ -94,6 +94,35 @@ def overlays(edl):
     return out
 
 
+def short_names(edl, roster):
+    """Name bars that shorten a name on the class roster ("Ceci", "Ceci De Guzzi Cassago"): bars carry the full one."""
+    out = []
+    for o in edl.get("overlays", []):
+        for key in ("name", "name1", "name2"):
+            name = (o.get("render") or {}).get(key)
+            if not name or name.casefold() in (r.casefold() for r in roster):
+                continue
+            full = [r for r in roster if shortens(name, r)]
+            if len(full) == 1:
+                out.append(problem(f"overlay {o['id']}: `{key}` is {name!r}, but the roster has {full[0]!r}: name bars use the "
+                                   f"full roster name", "names"))
+    return out
+
+
+def shortens(name, full):
+    """Every word of `name` is in `full`, or starts its first name ("Theo Williams" for Theodore Williams)."""
+    words = full.casefold().split()
+    return all(w in words or (len(w) > 1 and words[0].startswith(w)) for w in name.casefold().split())
+
+
+def job_roster(show_dir):
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(show_dir)), "brief.json")) as f:
+            return json.load(f).get("roster") or []
+    except FileNotFoundError:                                        # a show cut by hand has no job around it
+        return []
+
+
 def camera_slivers(edl, analysis):
     """Program recording: takes that start just before, or end just after, a cut the switcher made: a frame or two of
     the other camera would show. The message has the exact frame to use."""
@@ -150,7 +179,7 @@ def check(show_dir, anyway=False):
     must = overlays(edl) + rule_recording_range(edl)
     if anyway:
         return must
-    return (must + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
+    return (must + short_names(edl, job_roster(show_dir)) + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
             + [problem(p, "heard") for p in relisten.check(edl, show_dir)])
 
 

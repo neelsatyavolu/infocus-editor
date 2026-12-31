@@ -61,3 +61,40 @@ def test_a_switchers_take_needs_no_camera_unless_its_put_on_a_set(tmp_path):
     edl = {"fps": "60000/1001", "recordings": [rec], "segments": [{"id": "open", "kind": "source", "in": 100, "out": 600}]}
     assert edl_check.structure(edl) == []
     assert "cam" in edl_check.structure({**edl, "recomposite": True})[0]["detail"]
+
+
+ROSTER = ["Cecilia De Guzzi Cassago", "Duffy Williams", "EJ Kaleba", "Om Rajan", "Samanvika Senthil Kumar", "Theodore Williams"]
+
+
+def bars(*names, roster=ROSTER):
+    edl = {"overlays": [{"id": f"o{n}", "render": {"type": "lower", "name": name}} for n, name in enumerate(names)]}
+    return [p["detail"] for p in edl_check.short_names(edl, roster)]
+
+
+def test_a_name_bar_with_a_short_form_of_a_roster_name_is_refused():
+    """12-09-2026, on 5 of 19 test edits: "Ceci" and "Om" where every aired show had full names."""
+    for short, full in (("Ceci", ROSTER[0]), ("Ceci De Guzzi Cassago", ROSTER[0]), ("Om", "Om Rajan"), ("EJ", "EJ Kaleba"),
+                        ("samanvika", "Samanvika Senthil Kumar"), ("Theo Williams", "Theodore Williams")):
+        said_, = bars(short)
+        assert full in said_, short
+
+
+def test_full_names_guests_and_shows_with_no_roster_are_fine():
+    assert bars(*ROSTER, "Dan Schnur", "Sam Smith", "Williams", "", None) == []       # two people are a Williams
+    assert bars("Ceci", roster=[]) == []
+
+
+def test_both_names_of_a_dual_third_are_checked_against_the_jobs_roster(tmp_path):
+    import json
+    show = tmp_path / "show"
+    show.mkdir()
+    (tmp_path / "f.mov").touch()
+    (tmp_path / "brief.json").write_text(json.dumps({"roster": ROSTER}))
+    rec = {"id": "r1", "kind": "program", "frames": 900, "files": [{"path": str(tmp_path / "f.mov"), "role": "program", "offsetFrames": 0}]}
+    (show / "edl.json").write_text(json.dumps({
+        "fps": "60000/1001", "recordings": [rec], "segments": [{"id": "open", "kind": "source", "in": 100, "out": 600}],
+        "overlays": [{"id": "dual", "at": 160, "render": {"type": "dual", "name1": "Ceci", "name2": "Om", "duration": 5000}}]}))
+    (show / "analysis/r1").mkdir(parents=True)
+    (show / "analysis/r1/analysis.json").write_text(json.dumps({"shots": []}))
+    found = " ".join(p["detail"] for p in edl_check.check(str(show)))
+    assert "Cecilia De Guzzi Cassago" in found and "Om Rajan" in found
