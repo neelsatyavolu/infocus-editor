@@ -8,7 +8,7 @@ share is taken out as in green_key.py. Everywhere else the matte and colour from
 import cv2
 import numpy as np
 
-from green_key import _box, _colour, _enlarged, _nearest_colour, _ramp
+from green_key import _box, _colour, _enlarged, _nearest_colour, _ramp, _shrunk
 
 SKY = (22, 40)                 # how colourful the set has to be behind a pixel before its colour can tell them apart
 OWN = 0.22                     # a pixel holding less of the sky's colour than this is the anchor's own colour
@@ -31,7 +31,7 @@ def cut_out(frame, a, vis, behind, up):
         return None
     axis = tint / np.maximum(strength, 1)[..., None]
     held = ((f - f.mean(axis=2, keepdims=True)) * axis).sum(axis=2) / np.maximum(strength, 1)
-    own = _nearest_colour(f, cv2.erode(((held < OWN) & (a > 0.9)).astype(np.uint8), _box(5)))
+    own = _nearest_colour(_shrunk(frame).astype(np.float32), cv2.erode(((held < OWN) & (a > 0.9)).astype(np.uint8), _box(5)))
     if own is None:
         return None
     own = _enlarged(own, vis.shape)
