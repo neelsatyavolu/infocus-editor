@@ -44,7 +44,7 @@ VIDEO_BITRATE = "30M"          # about what the old H.264 Master preset produced
 VT_TRIES = 2
 AAC = ["-c:a", "aac", "-b:a", "320k", "-ar", str(SR)]
 AAC_OVER_DB = 0.1              # above the ceiling after encoding that's left alone
-AAC_TRIES = 5
+AAC_TRIES = 8
 DIP_STEP = 480                 # samples (10 ms)
 OVERLAY_FPS = "30000/1001"
 
