@@ -76,19 +76,27 @@ def overlays(edl):
 def camera_slivers(edl, analysis):
     """Program recording: takes that start just before, or end just after, a cut the switcher made: a frame or two of
     the other camera would show. The message has the exact frame to use."""
-    out, shots = [], analysis.get("shots", [])
-    for s in source_segments(edl):
-        for a, b in zip(shots, shots[1:]):
-            if a["cam"] == b["cam"] or not {a["cam"], b["cam"]} <= CAMS:
-                continue
-            cut = b["start"]
+    out, shots, takes = [], analysis.get("shots", []), source_segments(edl)
+    cuts = [(a["cam"], b["cam"], b["start"]) for a, b in zip(shots, shots[1:])
+            if a["cam"] != b["cam"] and {a["cam"], b["cam"]} <= CAMS]
+    starts = {s["in"]: s["id"] for s in takes}
+    ends = {s["out"]: s["id"] for s in takes}
+    for old, new, cut in cuts:
+        for s in takes:
             if 0 < cut - s["in"] <= SLIVER:
+                use = f"in {cut}" if s["in"] not in ends else both(ends[s["in"]], s["id"], cut)
                 out.append(problem(f"take '{s['id']}' starts {cut - s['in']} frame(s) before the switcher cut from "
-                                   f"{a['cam']} to {b['cam']}: use in {cut}"))
+                                   f"{old} to {new}: use {use}"))
             if 0 < s["out"] - cut <= SLIVER:
+                use = f"out {cut}" if s["out"] not in starts else both(s["id"], starts[s["out"]], cut)
                 out.append(problem(f"take '{s['id']}' ends {s['out'] - cut} frame(s) after the switcher cut from "
-                                   f"{a['cam']} to {b['cam']}: use out {cut}"))
+                                   f"{old} to {new}: use {use}"))
     return out
+
+
+def both(first, second, cut):
+    """Takes that carry straight on stay joined: moving one alone would open a gap."""
+    return f"out {cut} for '{first}' and in {cut} for '{second}'"
 
 
 def switcher(edl, show_dir):
