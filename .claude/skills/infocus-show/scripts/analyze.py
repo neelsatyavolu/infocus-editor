@@ -301,50 +301,79 @@ def speech_runs(wav):
     return runs
 
 
-def without_repeat(before, after):
-    """`after`, a new chunk's first line, less the words `before` (the last chunk's last line) already has. None if
-    that's all of it. Only lines that overlap in time: words said twice in a row are a real stumble."""
-    if after[0] >= before[1]:
-        return after
-    plain = [[re.sub(r"[^a-z0-9]", "", w.lower()) for w in line[2].split()] for line in (before, after)]
-    n = next((n for n in range(min(map(len, plain)), 0, -1) if plain[0][-n:] == plain[1][:n]), 0)
-    if not n:
-        return after
-    rest = " ".join(after[2].split()[n:])
-    return (before[1], max(before[1], after[1]), rest) if rest else None
+SEAM_APART_S = 1.5              # two chunks time the same word at most this far apart
+
+
+def timed_words(lines):
+    """(line, word, plain text, start) for each word, its time spread evenly over its line."""
+    out = []
+    for i, (t0, t1, text) in enumerate(lines):
+        ws = text.split()
+        out += [(i, j, re.sub(r"[^a-z0-9]", "", w.lower()), t0 + (t1 - t0) * j / len(ws)) for j, w in enumerate(ws)]
+    return out
+
+
+def shared_words(a, b):
+    """The longest run of words both chunks heard at about the same time, as (index in a, index in b, length)."""
+    best, key = None, (0, 0.0)
+    for i in range(len(a)):
+        for j in range(len(b)):
+            n = 0
+            while i + n < len(a) and j + n < len(b) and a[i + n][2] and a[i + n][2] == b[j + n][2]:
+                n += 1
+            apart = abs(a[i][3] - b[j][3])
+            alone = n == 1 and len(a[i][2]) < 4                   # a lone "to" or "the" proves nothing
+            if n and not alone and apart <= SEAM_APART_S and (n, -apart) > key:
+                best, key = (i, j, n), (n, -apart)
+    return best
+
+
+def join_chunks(before, after, start, overlap):
+    """Two chunks' lines as one transcript. Both heard the `overlap` seconds from `start`, but split it into different
+    lines, and the words at a chunk's very edge can be cut off: so go from one to the other after the longest run of
+    words they share. Without one, each chunk keeps the lines that start on its side of the middle,
+    and the later one also keeps a line that goes on after the earlier chunk ended."""
+    tail = [w for w in timed_words(before) if before[w[0]][1] > start]
+    head = [w for w in timed_words(after) if after[w[0]][0] < start + overlap]
+    run = shared_words(tail, head)
+    if not run:
+        mid = start + overlap / 2
+        return [ln for ln in before if ln[0] < mid] + [ln for ln in after if ln[0] >= mid or ln[1] > start + overlap]
+    i, j, n = run
+    (la, wa, _, _), (lb, wb, _, _) = tail[i + n - 1], head[j + n - 1]
+    (a0, a1, a_text), (b0, b1, b_text) = before[la], after[lb]
+    a_words, b_words = a_text.split(), b_text.split()
+    kept, rest = a_words[:wa + 1], b_words[wb + 1:]
+    a_end = a0 + (a1 - a0) * len(kept) / len(a_words)
+    b_start = min(max(a_end, b0 + (b1 - b0) * (wb + 1) / len(b_words)), b1)
+    joined = before[:la] + [(a0, round(a_end, 2), " ".join(kept))]
+    if rest:
+        joined.append((round(b_start, 2), b1, " ".join(rest)))
+    return joined + after[lb + 1:]
 
 
 def transcribe(wav, adir, total_s, chunk=120, overlap=4):
     segs = []
     t = 0.0
     while t < total_s:
-        joined = not segs                       # the first line of a later chunk still has to be joined to the last
         part = os.path.join(adir, "chunk.wav")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(t), "-t", str(chunk + overlap), "-i", wav, part], check=True)
         stem = os.path.join(adir, "chunk")
         subprocess.run(["whisper-cli", "-m", WHISPER_MODEL, "-f", part, "-l", "en", "-ml", "60", "-sow", "-osrt",
                         "-of", stem, "-np"], capture_output=True)
         txt = open(stem + ".srt").read() if os.path.exists(stem + ".srt") else ""
+        lines = []
         for a, b, w in re.findall(r"(\d\d:\d\d:\d\d,\d+) --> (\d\d:\d\d:\d\d,\d+)\n(.*)", txt):
             s0, s1 = (t + sum(float(v) * m for v, m in zip(x.replace(",", ".").split(":"), (3600, 60, 1))) for x in (a, b))
-            if t > 0 and s0 < t + overlap / 2:
-                continue                        # already covered by the previous chunk
-            if t + chunk + overlap < total_s and s0 >= t + chunk + overlap / 2:
-                continue
-            w = w.strip()
-            if w and not joined:
-                joined = True
-                line = without_repeat(segs[-1], (round(s0, 2), round(s1, 2), w))
-                if line is None:
-                    continue
-                s0, s1, w = line
-            if w and not (segs and segs[-1][2] == w and segs[-2:-1] and segs[-2][2] == w):   # drop looping hallucinations
-                segs.append((round(s0, 2), round(s1, 2), w))
+            if w.strip():
+                lines.append((round(s0, 2), round(s1, 2), w.strip()))
+        segs = join_chunks(segs, lines, t, overlap) if t else lines
         t += chunk
     for f in ("chunk.wav", "chunk.srt"):
         if os.path.exists(os.path.join(adir, f)):
             os.remove(os.path.join(adir, f))
-    return segs
+    return [ln for i, ln in enumerate(segs)                       # drop looping hallucinations
+            if not (i > 1 and segs[i - 1][2] == ln[2] == segs[i - 2][2])]
 
 
 def save_sheets(sheet_frames, fps, sdir, cols=6, rows=5):
