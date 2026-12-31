@@ -3,7 +3,7 @@ and frame-by-frame strips where each cover meets the old baked-in overlay's in a
 
     uv run --with pillow python check_render.py <show_dir> [render.mp4]
 Writes <show_dir>/check/: segments.jpg, covers_<id>.jpg, loudness.json; prints a loudness table.
-A segment's audio passes only when its true peak sits at the ceiling (-6.0 dBFS) within ±0.3 dB: under it is a
+A segment's audio passes only when its true peak sits at the ceiling (-6.0 dBFS, 0.3 dB either way): under it is a
 fail too (the producer's standard is -6 everywhere, packages and throws included).
 """
 import json
@@ -19,7 +19,7 @@ SHEET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sheet.py")
 
 
 def loudness(video, a, b):
-    r = subprocess.run(["ffmpeg", "-nostats", "-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", video, "-af", "ebur128=peak=true",
+    r = subprocess.run(["ffmpeg", "-nostats", "-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", video, "-vn", "-af", "ebur128=peak=true",
                         "-f", "null", "-"], capture_output=True, text=True).stderr
     i = re.findall(r"I:\s+(-?[\d.]+) LUFS", r)
     p = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r)
@@ -48,6 +48,9 @@ def loudness_rows(video, layout, edl):
                          "note": "too short to measure"})
             continue
         lufs, peak = loudness(video, a + 0.1, b - 0.1)
+        if not peak_ok(peak, target):                        # the loudest moment can be right at the segment's edge
+            _, whole = loudness(video, a, b)
+            peak = whole if peak_ok(whole, target) else peak
         rows.append({"segment": s["id"], "kind": s["kind"], "lufs": lufs, "peak": peak, "ok": peak_ok(peak, target)})
     return rows
 

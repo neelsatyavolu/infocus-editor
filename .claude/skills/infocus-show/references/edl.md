@@ -16,6 +16,7 @@ A full worked example (the 10-06-2026 show) is in `example-edl.json`.
     { "id": "intro", "kind": "file", "path": "{PACKAGE}/03 Intro & Outro/InFocus Intro 2026.mp4" },
     { "id": "open", "kind": "source", "cam": "M", "in": 3524, "out": 4684,
       "note": "Take 2 (take 1 was a false start)" },          // why: for the README and the next person
+                                               // "heard_ok": [3524, 4684] = you checked what `heard` said about this in/out: it's fine
     { "id": "college_visits", "kind": "source", "cam": "L", "in": 6260, "out": 7494,
       "card": { "title": "College visits tomorrow",
                 "points": ["Michigan State 9:05AM", "Northeastern University, 9:50 AM"],

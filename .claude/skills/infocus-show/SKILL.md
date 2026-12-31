@@ -18,7 +18,20 @@ A show filmed in several goes has several recordings, and the best take of a seg
 - build and render the show with ffmpeg
 - prove the render is right with `verify_render.py`
 
-Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means editing that file and re-running the affected scripts.
+Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means editing that file and running `produce.py` again.
+
+**The whole job in six moves.** The scripts do everything that isn't a judgment; you make the judgments.
+1. Read `brief.json`, the house rules and `show/analysis/prep.md` (the recordings are already analyzed).
+2. View the contact sheets and card stills it lists.
+3. Decide the takes, cameras, names and card wording. Check the in and out points on one `sheet.py` image.
+4. Copy `show/edl-start.json` to `show/edl.json`, add your takes, cards and overlays, and write `show/decisions.json`.
+5. Run `produce.py <job>`: graphics, mattes or re-composite, audio, render and every check. View the images it names, fix `edl.json` if something is wrong, and run it again.
+6. Run `produce.py <job> --finish --poster <n>`: the poster and `result.json`.
+
+**Work like this:**
+- **Use the scripts, don't study them.** Everything you need to run them is here. Open a script's source only when it crashed and its message doesn't say why. Never write your own version of one, and never call ffmpeg to render, key or mix something yourself.
+- **Wait once.** `prep.py` and `produce.py` take minutes. Run them in the foreground with the longest wait your shell allows, and don't check on them in between: they print one summary at the end.
+- **Batch.** Read several files in one command, view several images in one step, and put every cut point you want to check on one sheet.
 
 **Why replace instead of remove (program recordings):** the recording is the switcher's program output, so the old graphics are burned into the picture.
 - TV announcement cards get a fresh card fitted exactly over the set TV screen, with the anchor matted back in front.
@@ -41,7 +54,7 @@ Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means 
   - `note`: the producer's instructions for this edit (typed at Start or Redo), or null
   - `recomposite`: true when the producer ticked "Re-set the anchors on the virtual set" (see "Re-compositing onto the set")
   - `fix`: the fix request, or null
-  - `showDir`: your working folder. It holds `edl.json`, `Graphics/`, `Foreground/`, `Recomposite/`, `Audio/`, `analysis/`, `check/` and `layout.json`.
+  - `showDir`: your working folder. It holds `edl-start.json`, `edl.json`, `Graphics/`, `Foreground/`, `Recomposite/`, `Audio/`, `analysis/`, `check/` and `layout.json`.
   - `output`, `poster`: where the final render and poster go
   - `packageDir`: the InFocus 2026 Package folder. Its `README.md` and `_Working Files/NOTES.md` hold the producer's design decisions.
   - `houseRules`: the house rules file
@@ -50,8 +63,7 @@ Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means 
   ```
   export INFOCUS_PACKAGE="<brief.packageDir>" INFOCUS_JOB_DIR="<the job folder>"
   ```
-  For a themed show (see "Seasonal themes"), also `export INFOCUS_THEME=<theme>`.
-- **Progress:** at the start of every step, run `python $S/progress.py <stage> "<short message>"`. The stages are `analyze`, `graphics`, `audio`, `build`, `render`, `check` and `fix`. The Portal shows this line to producers.
+- **Progress:** producers see one line of progress on the Portal. `prep.py` and `produce.py` report their own; run `python $S/progress.py analyze "Choosing the takes"` before step 3.
 - **Output:** finish every run by writing `<job folder>/result.json` (format below), even when things went wrong.
 - **Tools:** shell, reading and writing files, and viewing image files. Nothing else. On the machine: ffmpeg/ffprobe, whisper-cli with `~/.cache/whisper-cpp/ggml-large-v3-turbo.bin`, Node with Playwright's Chromium (it drives the package's `graphics.html`), and Swift for the Vision matte (compiled on first use).
 - **Stay inside your lane:**
@@ -62,11 +74,16 @@ Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means 
 
 Read `brief.houseRules` before anything else. Its rules beat your own judgment, and `brief.note` (the producer's instructions for this show) beats the house rules for this edit.
 - Apply them without asking, and record each one you apply as a decision.
-- Flag a decision (`"flagged": true`) only when no rule covers it.
+- Flag a decision (`"flagged": true`) only when no rule covers it and a producer has something to decide. A flag stops the show at review, so these are recorded, never flagged:
+  - a submission that isn't in the script and wasn't read on camera (leave it out)
+  - a package graphic that looks different from what a house rule describes (plate shape, colours): the installed package is the current design
+  - a code on a flyer that the announcement doesn't ask anyone to scan (leave it off)
+  - anchors singing or joking in their own banter: the lyrics rule is about packages
+  - edge softness you had to enlarge a still to see. A fringe, halo or scrap of the old set that shows at normal size is still flagged.
 
 ## Workflow (`kind: "edit"`)
 
-Keep a running list of decisions in `<showDir>/decisions.json` as you go: `[{kind, detail, flagged}]`, where `kind` is one of `name`, `typo`, `take`, `package`, `fixup`, `card_written`, `card_mismatch`, `card_media`, `lyrics` or `other`. You copy it into `result.json` at the end.
+Keep a running list of decisions in `<showDir>/decisions.json` as you go: `[{kind, detail, flagged}]`, where `kind` is one of `name`, `typo`, `take`, `package`, `fixup`, `card_written`, `card_mismatch`, `card_media`, `lyrics` or `other`. `produce.py --finish` puts it into `result.json`.
 
 ### 1. Check the recordings
 Read `recordings.json`. The worker has already dropped SD captures and duplicates (`skipped`) and recorded each as a decision. Probe the files with `ffprobe`; expect 1920×1080 at 59.94. If nothing usable is left, write `result.json` with `abort` set to one of these plain reasons, and stop:
@@ -75,32 +92,15 @@ Read `recordings.json`. The worker has already dropped SD captures and duplicate
 
 A recording with a low `confidence` (or a detection decision the worker flagged) is a reason to look harder at its sheets, not to stop.
 
-### 2. Analyze (`progress analyze`, about 2–3 min per 8 minutes of recording)
-Analyze every recording into its own folder. Run them one after another (they share the GPU and whisper).
-- **Program recording** (its one `program` file):
-  ```
-  uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/analyze.py <program file> <showDir> --out <showDir>/analysis/<recording id>
-  ```
-- **Multicam recording** (all its camera files together, on the recording's timeline):
-  ```
-  uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/analyze_cameras.py <showDir> <brief.recordings> <recording id>
-  ```
-  It writes `analysis/<recording id>/multicam.md`: whether each feed shows its own set (and the TV), frozen stretches, the transcript, and for every speech run which feed's sound is loudest, how much each anchor's mouth moves (Apple Vision face landmarks) and the side that seems to be reading. Its contact sheets show M | L | R side by side.
-- (An older brief with only `source`: `analyze.py <brief.source> <showDir>`, into `analysis/`.)
-
-A program recording's `report.md` lists:
-- shots with their camera (M two-shot, L/R side sets with the TV, FS full-screen card or logo, BLACK, OTHER)
-- what's said in each shot, with restart cues flagged
-- the old overlays burned in, with exact frame windows
-- a still of every filmed TV card
-
-Then **open and view** the contact sheets in `analysis/sheets/` and every card still in `analysis/cards/`, and read the on-air text from them. A filmed card's text has to come from its still, because the anchors paraphrase it. A side-camera shot whose TV shows only the standby logo, or the switcher's flat blue key, had no card filmed: you write that card (step 4).
-
-**Submitted media:** when `brief.submissions` is set, fetch what people attached (about 20 s):
+### 2. Read what was found
+The worker ran `prep.py` before you started. Read `<showDir>/analysis/prep.md`. It has the theme, whether the anchors are re-composited, the reports and images to look at, the submitted media, and any step that failed with the command to run. If the file is missing, run it yourself:
 ```
-python3 $S/announcement_media.py fetch <brief.json> <showDir>/analysis/media
+uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/prep.py <job folder>
 ```
-It prints one line per link: an image (with the QR codes found in it), a web page, or why it couldn't be fetched. Open and view each image it saved.
+- **Program recording:** `report.md` lists the shots with their camera (M two-shot, L/R side sets with the TV, FS full-screen card or logo, BLACK, OTHER), what's said in each with restart cues flagged, the old overlays burned in with exact frame windows, and a still of every filmed TV card.
+- **Multicam recording:** `multicam.md` lists whether each feed shows its own set, frozen stretches, and for every speech run what's said, how much each anchor's mouth moves, which feed is loudest and the side that seems to be reading. Its contact sheets show M | L | R side by side.
+
+**Open and view** the contact sheets and every card still it lists, and read the on-air text from them. A filmed card's text has to come from its still, because the anchors paraphrase it. A side-camera shot whose TV shows only the standby logo, or the switcher's flat blue key, had no card filmed: you write that card (step 4). View each image under "Submitted media" too.
 
 If no recording has an M shot, or none has speech, abort with "This doesn't look like a show recording (no anchor shot)" or "(no speech)".
 
@@ -108,9 +108,10 @@ If no recording has an M shot, or none has speech, abort with "This doesn't look
 Shows are shot live with restarts, sometimes in several recordings. For each segment (open, each announcement, throws, close):
 - **Any recording:** the take can come from any recording; compare them all. A later recording is often a restart of the whole show or of the part that went wrong.
 - **One recording per take:** a take lives inside one recording (`in`/`out` on that recording's timeline). It never spans two; a cut between recordings is just a cut between two takes.
-- Keep the **last complete, clean read**. Crew chatter ("start from the top", "are they recording") and stumbles mark where restarts begin. When two reads are equally good, use the later one.
+- Keep the **last complete, clean read**. Crew chatter ("start from the top", "are they recording") and stumbles mark where restarts begin. A line read again was redone because the crew wasn't happy with the first, so a later complete read wins. Only wrong, missing or garbled words, or noise over them, rule it out: longer pauses don't, and neither does the earlier read running on from the announcements.
 - **In point:** about 0.4–0.6 s before the first word, once the anchor is settled and looking at the lens.
-- **Out point:** after the last word, before they relax or look away. Use `analysis.json` `speech_runs_s` to land in silence.
+- **Out point:** after the last word, before they relax or look away.
+- **Never cut inside speech:** both points land in the gaps between speech runs (`report.md`, `multicam.md`, or `speech_runs_s` in `analysis.json`). `produce.py` refuses a cut that doesn't; when the recording leaves no clean gap (crew talking over the last word, a take that has to start at a flash), pick the least bad point, run it with `--anyway` and flag a `take` decision. Two takes that carry straight on (one's `out` is the next one's `in`) are a camera change, not a cut, and can fall anywhere sensible.
 - **Live runs:** keep consecutive announcements that ran live back to back as they aired, switcher cuts included. Split them into one segment per camera run, so each gets its own card and its own audio level.
 - **Drop:** operator mistakes such as full-screen card flashes, an early outro, or black. When words are spoken under a flash, don't cut them: hold a clean frame (see "When the switcher misfired").
 
@@ -146,7 +147,7 @@ Apply these rules (plus the house rules) and record each as a decision:
   - Record each as `card_written` (not flagged) with the card's text.
 - **Card vs script:** compare each filmed card with `brief.announcements`. If they differ beyond a typo, keep the filmed text and flag `card_mismatch`.
 - **Card media (QR codes):** a card can show one image on its right, and the only image worth it is a QR code viewers scan (a flyer or poster is unreadable on the TV). Match each card to its submission in `brief.submissions` by its text, then decide from that submission, `analysis/media/media.json` and the filmed card:
-  - **A QR was attached** (an image with a QR code in `media.json`): put it on the card. If the image is just the QR (`qrOnly`), use the file as `image`. If it's a flyer with a QR in it, make a clean one from the code's payload: `python3 $S/announcement_media.py make "<payload>" <showDir>/analysis/media/<segment id>-qr.png`. A flyer with several codes: pick the one the announcement asks people to use (sign up, RSVP, tickets); if that's unclear, use none and flag it.
+  - **A QR was attached** (an image with a QR code in `media.json`): put it on the card. If the image is just the QR (`qrOnly`), use the file as `image`. If it's a flyer with a QR in it and the announcement (or its note) asks people to do what the code is for (scan, sign up, RSVP, buy tickets), make a clean one from the code's payload; otherwise leave it off, without a flag: `python3 $S/announcement_media.py make "<payload>" <showDir>/analysis/media/<segment id>-qr.png`. A flyer with several codes: pick the one the announcement asks people to use (sign up, RSVP, tickets); if it asks for one and which is unclear, use none and flag it.
   - **No QR attached, but the announcement or its note asks for one** ("scan the QR", "put the QR code on screen"), or the attached link is itself the sign-up, RSVP, form or ticket page: make a QR of that link. Never make one for a link that isn't in the submission.
   - **The filmed card had a QR:** the fresh card needs it too. Use the submission's, or read it from the card still (`python3 $S/announcement_media.py read <still>`) and make a clean one.
   - **Otherwise no image:** a flyer or poster with no QR, a photo, or an informational link the announcement doesn't ask viewers to visit.
@@ -157,12 +158,12 @@ Apply these rules (plus the house rules) and record each as a decision:
   - **A queued package nobody throws to:** leave it out and flag a `package` decision saying which one, so a producer can check it wasn't meant for this show.
 - **Package music:** transcribe or listen to it. Explicit lyrics get a flagged `lyrics` decision.
 - **Producer's instructions:** if `brief.note` is set, follow it where it's about this edit, even over a house rule, and record what you did as `other`. If something in it can't be done (a take that doesn't exist), do the closest thing and flag it.
-- **Theme:** decide it before step 2 (see "Seasonal themes") and record it as `other`.
-- **Re-composite:** decide whether the anchors are re-set on the clean virtual set (see "Re-compositing onto the set") and record which trigger turned it on as `other`.
+- **Theme:** `edl-start.json` has the date's look. Change it only when a note or house rule asks (see "Seasonal themes"), and record the look as `other`.
+- **Re-composite:** `edl-start.json` turns it on for the producer's checkbox and for a green-screen recording. A note or house rule can turn it on too (see "Re-compositing onto the set"). Record what turned it on as `other`.
 
 ### 5. Fresh-graphics checklist, then write `<showDir>/edl.json`
 The format and rules are in `references/edl.md`; a complete example is in `references/example-edl.json`.
-- **Top of the file:** set `"show": "InFocus Show MM-DD-YYYY"`, `"package": <brief.packageDir>`, `"theme"` for a themed show (see "Seasonal themes"; leave it out otherwise), `"recomposite": true` for a re-composited show, `"intros"`: `brief.intros` as it is (the intro picked on the Portal for each look; leave it out when the brief has none), and `"recordings"`: the `recordings` list copied from `recordings.json` (every take and overlay refers to it). An older brief with only `source` sets `"source"` instead.
+- **Start from `edl-start.json`:** copy it to `edl.json`. The show name, fps, package, theme, recordings, intro, queued packages and outro are already right. Keep them as they are, put your takes between the intro and the outro in program order, and move each `package_N` to its throw (adding its `toss_said`).
 - **Every take** names its source: `"recording": "r1"` and `"cam"`, with `in`/`out` on that recording's timeline. In a program recording `cam` is the camera the analysis saw (it picks which TV a card goes on); in a multicam recording it's the camera file the take reads.
 - **Every overlay** names its `"recording"` too: `at` is a frame of that recording.
 
@@ -183,8 +184,8 @@ The format and rules are in `references/edl.md`; a complete example is in `refer
 - **The Follow card** (the theme's; normally `{PACKAGE}/08 Follow InFocus/InFocus Follow Us.mov`) once in the close, unless the close already has an old one you're covering.
 
 **Every show:** the first segment is the theme's intro and the last is its outro (normally `{PACKAGE}/03 Intro & Outro/InFocus Intro 2026.mp4` and `{PACKAGE}/03 Intro & Outro/InFocus Outro 2026.mp4`).
-- **Which intro:** once `"theme"` and `"intros"` are in `edl.json`, run `python $S/common.py intro <showDir>` and use the path it prints. It is the intro the producers picked on the Portal for this look, or the theme's usual intro when they picked none. Rule 5 of the check wants exactly that file.
-- **If the pick isn't installed** (`brief.intros` names a file for this look, but the printed path ends in a different file name): keep the printed intro and flag an `other` decision naming the missing file. A pick that is the usual intro's own file name is fine.
+- **Which intro:** `edl-start.json` has the one the producers picked on the Portal for this look, or the theme's usual intro. Rule 5 of the check wants exactly that file. After changing the theme or `"intros"`, `python $S/common.py intro <showDir>` prints the path to use.
+- **If the pick isn't installed** (`brief.intros` names a file for this look, but the intro path ends in a different file name): keep the intro and flag an `other` decision naming the missing file. A pick that is the usual intro's own file name is fine.
 - **A note asking for another intro** for this show ("use the original Christmas intro"): set that look's entry in `"intros"` to the file it means (one of the names in the theme's `03 Intro & Outro` folder), or remove the entry for the usual intro, then run the command again.
 
 **Graphics go over the picture as they are:**
@@ -202,30 +203,25 @@ A re-composited show cuts the anchors out of every take and seats them properly 
   A theme never turns it on by itself: a themed show filmed on the regular set keeps its recorded picture unless one of these asks. When it is on, the takes go onto the theme's sets.
 - **Always on for green screen:** when any take reads a raw green-screen camera file (the studio recorded the cameras without the virtual set: green behind the anchors, no set, no TV), re-composite the whole show, checkbox or not. There's no set in that picture to fall back to, so it can't go out as recorded. `multicam.md` and the worker's role detection read those feeds' cameras from where the people sit (two people: M; one on the right: L; one on the left: R), and `recomposite.py` notices them itself (`"green": true` in `plan.json`) and keys them instead of comparing with a set. Record the trigger as `other` ("green-screen recording").
 - **Set** `"recomposite": true` at the top of `edl.json`, and record the trigger as `other`.
-- **Missing sets:** if `recomposite.py` stops because the show's theme has no Left, Middle or Right set on this Mac, build the show without re-compositing (leave `"recomposite"` out and run `foreground.py <showDir>` for every take with a card, as in step 6), and flag an `other` decision naming the theme's missing sets. A green-screen show can't be built without its sets: finish with `needsReview: true` and say which sets are missing.
-- **Green-screen keying** was tuned on the first real green-screen show (11-20-2026: three locked-off cameras, the anchors at a green table). The camera files' names (Left, Right) don't decide their roles: the file whose one anchor sits on the left of the frame is R, whatever it's called. The green tablecloth hides the anchors below the real table's edge, so the key alone ends the body where the virtual table's back edge should be, with the forearms and hands carrying on over it. View one `-after.jpg` and `-alpha.jpg` per camera with care: green fringe or a halo around hair and shoulders, fingers or hair keyed away, a patch of key or tablecloth left between the arms, or green clothes with holes in them. Inside an anchor, green clothes stay solid and keep their colour (12-11-2026: a dark green knit sweater); only clothes as bright and green as the screen itself still key through. Spill is pulled out of the whole anchor except clothes that are green themselves. Flag an `other` decision naming the take if you see any of it; a green-screen take always keeps its best matte (it never falls back).
-- **One seat per green-screen camera:** the cameras and the real table never move, so every take from a camera is rendered with that camera's median seat, never the take's own (a take where the other anchor's hands reach into the corner of a side camera would otherwise measure much lower). `--preview` shows the take's own measurement until the camera's takes have been rendered once, so preview two or three takes per camera; when the seat needs fixing, give every take from that camera the same `"seat"`. Moving, scaling up or down evenly and nothing else: never stretch or squash the anchors.
+- **Missing sets:** if `recomposite.py` stops because the show's theme has no Left, Middle or Right set on this Mac, build the show without re-compositing (take `"recomposite"` out of `edl.json` and run `produce.py` again), and flag an `other` decision naming the theme's missing sets. A green-screen show can't be built without its sets: finish with `needsReview: true` and say which sets are missing.
+- **Green-screen keying** was tuned on the first real green-screen show (11-20-2026: three locked-off cameras, the anchors at a green table). The camera files' names (Left, Right) don't decide their roles: the file whose one anchor sits on the left of the frame is R, whatever it's called. The green tablecloth hides the anchors below the real table's edge, so the key alone ends the body where the virtual table's back edge should be, with the forearms and hands carrying on over it. View one `-after.jpg` and `-alpha.jpg` per camera with care: green fringe or a halo around hair and shoulders, fingers or hair keyed away, a patch of key or tablecloth left between the arms, or green clothes with holes in them. Each edge pixel is separated into the anchor's own colour and the screen behind it, and the hands' shadow on the tablecloth is kept as a shadow on the new table. Inside an anchor, green clothes stay solid and keep their colour (12-11-2026: a dark green knit sweater); only clothes as bright and green as the screen itself still key through. Green light is taken out of the whole anchor except clothes that are green themselves. Flag an `other` decision naming the take if you see any of it; a green-screen take always keeps its best matte (it never falls back).
+- **One seat per green-screen camera:** the cameras and the real table never move, so every take from a camera is rendered with that camera's median seat, never the take's own (a take where the other anchor's hands reach into the corner of a side camera would otherwise measure much lower). when the seat needs fixing, give every take from that camera the same `"seat"`. Moving, scaling up or down evenly and nothing else: never stretch or squash the anchors.
 - **No fix-up clips on re-composited takes:** `hold`, `patch` and `under` clips are cut from the old recording and would put it back over the new picture (verify rule 12 fails them). A full-screen flash is held by `recomposite.py` itself, a logo bug goes with the old set, and an old Follow card is covered by the theme's plain Follow card. Old name bars, dual thirds and Follow cards still get their fresh covers as usual.
-- **Run it in step 6**, after `render_graphics.mjs` (it puts the fresh cards on the TVs):
-  ```
-  uv run --with numpy --with opencv-python python $S/recomposite.py <showDir>
-  ```
-  About 1.5× the takes' length on this Mac. It writes `Recomposite/plan.json` and, per take, a clip and `<id>-before.jpg` / `-after.jpg` / `-alpha.jpg`.
-- **Seat every take yourself.** The script's seat is only a first guess; you decide. Before rendering, preview each take (one middle frame, a few seconds):
-  ```
-  uv run --with numpy --with opencv-python python $S/recomposite.py <showDir> --preview <id>
-  ```
-  It prints the seat it used (`scale`, `x`, `y`) and writes `Recomposite/<id>-preview-after.jpg` and `-guide.jpg` (the table's back edge in magenta, its front lip in yellow). View it and check, against the 2025 reference look:
+- **`produce.py` runs it** and names one `-after.jpg` per camera to look at (M, L, R). The script's seats are right on almost every show, so don't preview takes beforehand. Check each image against the 2025 reference look:
   - **the body's bottom on the table's back edge:** where the shirt ends, or the switcher's straight crop line, sits right on the magenta edge all the way along. Any strip of the set showing under it is floating: move them down. The body never shows below the edge (only arms and hands do).
   - **arms and hands on the table top**, in front of the edge and above the yellow lip, never hidden behind the front panel
   - **on a side set, the head, hair and shoulders off the TV screen**, as far as the frame allows
   - **in frame:** nobody who was fully in shot is cut off by the frame edge
   - **the same size and height** in every take from one camera
   - **a two-shot (M) balanced by the script:** it puts the midpoint between the two anchors' own middles on the frame's centre, then, on a green screen, moves a broader anchor in on their own until both sides of the frame have the same space. Leave M takes without a `"seat"` so the script's balance stays. Centring the pair's outer edges by hand instead (12-04-2026: x −88) left the gap between them off centre, and producers noticed. A `"seat"` you write keeps the script's one-anchor move; to set that move yourself, add `"move": {"side": "right", "x": -60}` (`x` larger moves them right; they also go down to follow the table's curved back edge).
-  When it's off, write the take's own seat into `edl.json`, starting from the printed numbers, e.g. `"seat": {"scale": 0.94, "x": 295, "y": 100}` (`y` larger moves them down, `x` larger moves them right, `scale` 0.8-1.25), and preview again until it's right. Give takes from one camera the same seat unless the camera moved. Record each seat you set as an `other` decision (not flagged). Then run `recomposite.py` (or `--only <id>`) to render.
-- **View** one `-after.jpg` per camera (M, L, R) after rendering: edges clean, no old set or graphic around them.
-- **Copy its decisions:** every take's `flag` in `plan.json` is a flagged `other` decision (a take that kept its original picture, or kept a rough matte on a different set). A take with `"tight": true` gets an `other` decision (not flagged) that its camera was framed tight, so the anchors sit a little low. An `"abandoned"` plan (too slow for this Mac) is one flagged `other` decision, and the show builds from the recordings as usual.
-- **Takes that kept their original picture** (`"status": "fallback"`) still need `foreground.py --only <id>` when they have a card.
+  - **edges clean:** no old set, old graphic, green fringe or halo around them
+
+  When a camera is off, take its numbers from `Recomposite/plan.json` (`s`, `tx`, `ty`), and give every take from that camera a corrected `"seat"` in `edl.json`, e.g. `"seat": {"scale": 0.94, "x": 295, "y": 100}` (`y` larger moves them down, `x` larger moves them right, `scale` 0.8-1.25). To try a seat in a few seconds before the full run:
+  ```
+  uv run --with numpy --with opencv-python python $S/recomposite.py <showDir> --preview <id>
+  ```
+  It writes `Recomposite/<id>-preview-after.jpg` and `-guide.jpg` (the table's back edge in magenta, its front lip in yellow). Then run `produce.py` again. Record each seat you set as an `other` decision (not flagged).
+- **Its decisions** (a take that kept its original picture, a rough matte, a camera framed tight, a plan abandoned as too slow) go into `result.json` by themselves.
 
 ## Seasonal themes
 
@@ -233,14 +229,14 @@ A themed show uses a seasonal look for every graphic: intro, outro, name bars, d
 
 - **Themes:** `halloween`, `thanksgiving` and `christmas`.
 - **When:**
-  - **By date, with no note needed:** run `python $S/common.py <brief.showDate>`. It prints the date's theme, or an empty line for the regular look:
+  - **By date, with no note needed** (already in `edl-start.json`):
     - `halloween` from Oct 15 to Oct 31
     - `thanksgiving` from Nov 1 to the day before Thanksgiving (the fourth Thursday of November)
     - `christmas` from Thanksgiving to Dec 25
   - **Unless asked otherwise:** when `brief.note`, `brief.fix.text` or a house rule asks for another look, use that instead: the regular look ("regular graphics", "no Christmas theme") or another theme ("Halloween show", "use the Thanksgiving graphics"), in or out of its season.
   - Nothing else turns a theme on: not costumes on air, not seasonal sets or graphics in the recording. Otherwise use the regular look.
   - Only an explicit request for another look changes it. A house rule or note that just names an intro or outro file (older rules say "use `InFocus Intro 2026.mp4` and `InFocus Outro 2026.mp4`") means "use the package's intro and outro", not "use the regular look": keep the date's theme.
-- **Set it everywhere:** `export INFOCUS_THEME=<theme>`, and `"theme": "<theme>"` at the top of `edl.json`. `render_graphics.mjs`, `verify_render.py` and the rest read it from there.
+- **Changing it:** set `"theme": "<theme>"` at the top of `edl.json` (`""` for the regular look), and switch the intro, outro and Follow paths to that look's files. Every script reads it from there.
 - **Its files** (paths in `edl.json`):
 
   | | Halloween | Thanksgiving | Christmas |
@@ -250,109 +246,72 @@ A themed show uses a seasonal look for every graphic: intro, outro, name bars, d
   | Follow card | `{PACKAGE}/Themes/Halloween/08 Follow InFocus/InFocus Follow Us (Halloween).mov` | `{PACKAGE}/Themes/Thanksgiving/08 Follow InFocus/InFocus Follow Us (Thanksgiving).mov` | `{PACKAGE}/Themes/Christmas/08 Follow InFocus/InFocus Follow Us (Christmas).mov` |
 
   Name bars, dual thirds and cards come from `render_graphics.mjs` in the theme's colors.
-- **If the theme's files aren't installed** (no `{PACKAGE}/Themes/<Name>/`, or `render_graphics.mjs` stops saying the package's graphics.html has no such theme): use the regular look: `unset INFOCUS_THEME`, set `"theme": ""` in `edl.json`, switch the intro, outro and Follow paths back to the regular files, and flag an `other` decision saying that theme's graphics aren't on this editing Mac.
+- **If the theme's files aren't installed** (no `{PACKAGE}/Themes/<Name>/`, or `render_graphics.mjs` stops saying the package's graphics.html has no such theme): use the regular look: set `"theme": ""` in `edl.json`, switch the intro, outro and Follow paths back to the regular files, and flag an `other` decision saying that theme's graphics aren't on this editing Mac.
 - **The recording:** a show may be filmed on the Halloween, Thanksgiving or Christmas virtual sets, with that theme's graphics burned in, whatever look you output. The analysis recognises every installed set and finds pumpkin, cranberry, gold and Christmas red overlays as well as green ones, and every old graphic still gets covered.
 
-### 6. Graphics, mattes and audio
-Run `progress graphics`, then these two in parallel, in the background:
+### 6. Produce the show
 ```
-node $S/render_graphics.mjs <showDir>
-uv run --with numpy --with opencv-python python $S/foreground.py <showDir>
+uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/produce.py <job folder>
 ```
-Then open and view one card still (is the text right?) and one foreground frame over magenta (is the anchor's edge clean?).
+It takes about 3–8 minutes. First it checks `edl.json` and stops in a second, naming every mistake, if something in it can't work. Then it makes the graphics, the anchor cut-outs (or the re-composite) and the sound, renders to `brief.output`, runs `check_render.py` and `verify_render.py`, and finds poster frames. Run it again after any change to `edl.json`: it repeats only what the change touches.
 
-**A re-composited show** skips `foreground.py` here: once `render_graphics.mjs` has finished, run `recomposite.py` (see "Re-compositing onto the set"), then `foreground.py --only <id>` for each fallback take with a card. `recomposite.py` uses the GPU and every core, so don't run analysis or whisper alongside it.
+It ends with PASS or FAIL, each failure, the decisions the scripts recorded by themselves (quiet or clipped mics, re-composite notes) and the images to look at.
+- **Exit 1:** `edl.json` or the render failed a check (below). Fix `edl.json` and run it again.
+- **Exit 2:** a step crashed. It prints the end of that step's log (all in `check/logs/`). Fix the cause (usually a missing file) and run it again. If the same step crashes twice for no reason you can fix, finish (step 9): `--finish` reports the last render with `needsReview`, and says your change isn't in it. Add a flagged decision saying why. If there's no render at all, write `result.json` with `abort`.
+- **`heard` (a take that may have a mistake left in it):** the main transcript sometimes tidies a flub away, so each chosen take is heard again on its own and the line shows what was really said. Trust it over the transcript: move the take past the mistake, or split the take around it. When it's meant to be said like that (a name said twice in an announcement, a joke), add the `heard_ok` it gives you to the segment and run again; no flag needed.
+- **`--anyway`:** renders a cut list whose only mistakes are ones you can't fix (no silence to cut in, a shot that has to be short, an older edit's cut when you're only fixing a card). Its checks still fail for it, so the edit stops at review. Never use it to skip a mistake you could fix.
 
-Run `progress audio`, then master the audio (about 1 min). This makes the finished WAVs the build puts on the program audio:
-```
-uv run --with numpy python $S/master_audio.py <showDir>
-```
-- **Anchors:** clipped recordings are declipped first (`adeclip`, only when the segment has flat tops). Then room noise comes down: a high-pass for rumble, then RNNoise (`arnndn` with `scripts/models/rnnoise-voice-recording.rnnn`), which drops room noise and keeps the voice's tone. Then dynamic normalization evens out a quiet mic, even inside a two-shot. Then a gentle voice compressor (so a dynamic mic and a compressed one end up equally loud), a trim to the same loudness (−16 LUFS) and a −6 dBFS limiter. Anchor segments must stay within 3 dB of each other (`verify_render.py` rule 6). Leave `dialogue_lufs` at its default unless a house rule says otherwise.
-- **Packages** are loudness-matched. **Intro and outro** get a static gain.
-- **Then every segment** gets a final gain so its true peak sits at exactly −6 dBFS. That's the producer's standard, packages and throws included.
-- Check `Audio/levels.json`. A segment with `"reached": false` couldn't reach −6 within +6 dB (near silence). Flag it. A `clipped_pct` over 1 means the anchors' mic gain was too hot at the board. It was declipped, but tell the producer to turn the gain down.
+**What the sound step does:** a dead or backwards channel is repaired, clipped recordings are declipped, room noise comes down, a muffled, thin, boomy or sharp mic is brought into the range of natural speech, harsh "s" sounds and thumps are held down, the anchors are brought within 3 dB of each other at −16 LUFS, packages are loudness-matched, and every segment peaks at exactly −6 dBFS (the producer's standard, packages and throws included). Leave `dialogue_lufs` at its default unless a house rule says otherwise.
 
-### 7. Build and render (`progress render`, about 2 min for an 8-minute show)
-```
-uv run --with numpy python $S/build_ffmpeg.py <showDir> --output <brief.output> --version <brief.version>
-```
-One ffmpeg run stacks the edit and renders it to `brief.output` (H.264, AAC):
-- **Program:** the takes (each read from its recording's file: the program file, or the take's camera file at `in + offsetFrames`), packages, slates, intro and outro.
-- **Cards:** fitted onto the set TV.
-- **Anchor foregrounds** over the cards.
-- **Overlays** at their `at` frames.
-- **Audio:** the mastered WAVs, cut to picture.
+### 7. Look at it
+View every image `produce.py` names, together:
+- `check/segments.jpg`: every segment and card. Is each card's text right, on the right take? Is the anchor's edge clean?
+- `check/covers_<id>.jpg`: no edge of an old plate may show on any frame.
+- `Recomposite/<id>-after.jpg` (re-composited shows): see "Re-compositing onto the set".
+- `check/poster/candidates.jpg`: pick the poster now (step 9).
 
-It also writes:
-- `layout.json`: where every segment, card and overlay landed (`check_render.py` and `verify_render.py` read it)
-- `timeline.fcpxml`: the same edit, for a person to open in an editing app if they ever need to fix something by hand
-
-The frame rules it follows are in `references/gotchas.md`.
-- **Run it alone:** the encoder uses the GPU (VideoToolbox), so don't run `analyze.py` or whisper at the same time.
-- **If it fails:** read the error, fix the cause (usually a missing graphic or WAV), and run it again. If it fails twice for no reason you can fix, finish with `needsReview: true` and say why.
-- **Probe the result** with `ffprobe` for a video and an audio stream before checking it.
-
-### 8. Check, then verify (`progress check`)
-```
-uv run --with pillow python $S/check_render.py <showDir> <brief.output>
-uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/verify_render.py <showDir> --render <brief.output>
-```
-1. **View the sheets:** open and view `check/segments.jpg` (every segment and card) and each `check/covers_<id>.jpg`. No edge of an old plate may show on any frame.
-2. **Read the verdict:** `verify_render.py` writes `check/verify.json`. **You're done only when it passes.** Each failure names the rule, the segment or overlay, and the frames:
+### 8. When a check fails
+**You're done only when it passes.** Each failure names the rule, the segment or overlay, and the frames:
    - **1, switcher frames in a take:** a flash wasn't cut or held, or a hold came from the wrong frame. Grab frames by index.
    - **2 or 3, a cover too short, too early or too small** (program recordings): fix `at`, `duration` or `scale`, or add an `under` patch.
    - **4, an uncovered graphic or a side-camera segment without a card** (program recordings): add the cover or the card.
    - **5, intro or outro:** use the package files, and cut the switcher's own.
-   - **6, audio:** a segment isn't at −6 dBFS, or anchor loudness is off. Check `levels.json` and re-run `master_audio.py`.
-   - **7, basics:** check the render settings, and that the render finished.
+   - **6, audio:** a segment isn't at −6 dBFS, or anchor loudness is off. Look at that segment in `Audio/levels.json`: a take that is mostly silence or crew talk is usually the wrong take.
+   - **7, basics:** the render's format or length is wrong. Delete `brief.output` and run `produce.py` again.
    - **8, side set:** an L/R take doesn't show that set with its TV, or has no card. Check the camera and the feed.
    - **9, shot length** (multicam): a shot is under 1.5 s. Merge it into its neighbour or move the cut to another sentence break.
    - **10, sync** (multicam): a camera's picture and the sound are more than a frame apart. The recording's offsets in `recordings.json` are wrong for that camera: don't edit them yourself; finish with `needsReview: true` and say which camera.
    - **11, recording range:** a take runs past the end of its recording. Pull its `out` in.
-   - **12, one set** (re-composited shows): `recomposite.py` didn't run, ran for another theme, a take is left on a different set than the show, or a fix-up clip from the old recording sits over a re-composited take. Run `recomposite.py` again for the show's theme, or take the fix-up clip out.
-3. **Fix and repeat:** fix in `edl.json`, re-run only the affected steps, rebuild to `brief.output`, and verify again.
-   - **Never work around a check.** Fix what it found (a take, a cover, a card) in `edl.json`. To make a check pass, never:
-     - resize, recolor, re-time, move or swap a package graphic
-     - reframe, rescale or recomposite the anchors, or swap in the clean set image
-     - change how `build_ffmpeg.py` encodes
+   - **12, one set** (re-composited shows): a take is left on a different set than the show, or a fix-up clip from the old recording sits over a re-composited take. Take the fix-up clip out.
+   - **13, cut in speech:** an in or out point lands while somebody is talking. Move it to the silence the message names.
 
-     The checks already leave your fresh graphics out and allow for encoding. If a check still fails while the sheets look right, finish with `needsReview: true` and say which rule failed and why.
-4. **After two fix rounds,** if it still fails, finish anyway with `needsReview: true` and the remaining failures in `checks.failures`. Never loop forever.
+**Never work around a check.** Fix what it found (a take, a cover, a card) in `edl.json`. To make a check pass, never:
+- resize, recolor, re-time, move or swap a package graphic
+- reframe, rescale or recomposite the anchors, or swap in the clean set image
+- change how `build_ffmpeg.py` encodes, or any other script
 
-The worker runs `verify_render.py` again after you finish, so don't claim a pass you didn't get.
+The checks already leave your fresh graphics out and allow for encoding. If a check still fails while the sheets look right, finish anyway: `--finish` sets `needsReview` and lists the failures. Add a flagged `other` decision saying which rule failed and why.
 
-### 9. Poster, README, result
-- **Poster:** a moment while the dual third is fully on screen (not animating) where both anchors look natural: eyes open, mouths at rest, facing the camera. Find the candidates, view the sheet, pick one, then make the poster at its seconds:
+**After two fix rounds,** if it still fails, finish the same way. Never loop forever. The worker runs `verify_render.py` again after you finish.
+
+### 9. Poster and result
+- **Poster:** a moment while the dual third is fully on screen (not animating) where both anchors look natural: eyes open, mouths at rest, facing the camera. `check/poster/candidates.jpg` has the best 6 by face score, numbered. The score is a guide: pick by eye, and record the pick as `other` when it isn't #1.
+- **Decisions:** `decisions.json` holds every decision from steps 3 and 4 (`detail` at most 300 characters, at most 50 decisions).
+- **Finish:**
   ```
-  uv run --with numpy --with opencv-python --with pillow python $S/poster_pick.py <showDir> <brief.output> <showDir>/check/poster
-  python $S/poster.py <brief.output> <seconds of the frame you picked> <brief.poster>
+  uv run --with numpy --with opencv-python --with pillow --with soundfile python $S/produce.py <job folder> --finish --poster <number>
   ```
-  `poster_pick.py` scores every anchor's face with Apple Vision and puts the best 6 on `check/poster/candidates.jpg`, labelled with their seconds (with no dual third it looks at the first two-shot of the open). The score is a guide: pick by eye, and record the pick as `other` when it isn't #1.
-- **README:** keep a short `README.md` in `showDir`: takes used and why, text changes, placeholders, fix-up clips, anything unverified.
-- **result.json:** write `<job folder>/result.json`:
-
-```json
-{ "output": "<brief.output>", "poster": "<brief.poster>",
-  "decisions": [{"kind": "name", "detail": "Dual third filmed with a short first name; used the brief spelling", "flagged": false}],
-  "checks": {"coversClean": true, "loudness": [{"segment": "open", "lufs": -19.5, "peak": -6.0, "ok": true}], "failures": []},
-  "needsReview": false, "reply": null, "abort": null }
-```
-
-- `checks.coversClean` is `verify.json` `pass`.
-- `checks.loudness` is `verify.json` `loudness`.
-- `checks.failures` is its `failures`.
-- `needsReview` is true when any decision is flagged or any check failed.
-- `detail` is at most 300 characters, with at most 50 decisions.
-- **Abort:** `{"output": null, "poster": null, "decisions": [...], "checks": {"coversClean": false, "loudness": []}, "needsReview": true, "abort": "<plain reason>"}`.
+  It makes the poster and writes `<job folder>/result.json` from `decisions.json`, the checks and what the scripts flagged. `needsReview` is true when any decision is flagged or any check failed. When none of the candidates works, give a moment of your own with `--poster-at <seconds>` in place of `--poster`.
+- **Abort** (nothing usable to edit): write `result.json` yourself: `{"output": null, "poster": null, "decisions": [...], "checks": {"coversClean": false, "loudness": []}, "needsReview": true, "reply": null, "abort": "<plain reason>"}`.
 
 ## Fix requests (`kind: "fix"`)
 
 A producer reviewed the previous version and typed `brief.fix.text`, for example "the Math Club card should say …" or "cut the stumble at the start of the close". The job folder and `showDir` are as you left them.
-1. Run `progress fix`. Read `edl.json`, `decisions.json`, the last `result.json` and `README.md` in `showDir` / the job folder.
+1. Run `progress fix`. Read `edl.json` and `decisions.json` in `showDir`, and the last `result.json`.
 2. Apply the request by editing `edl.json`. Change nothing the producer didn't ask about. Timecodes they give are in the previous render (`layout.json` maps render frames to segments).
    - **Which shot they mean:** producers name shots loosely ("camera two", "the center camera", "the two-shot", "Bill's shot"). A number is not a file: `src/02.mov` is only the download order, and a file named Left can be the R camera. Find the takes that actually show what they describe by looking at frames of the previous render (for "more space on the right", measure the space on each side in every camera's takes), and change those. If more than one camera fits, fix each one that does. Say in `reply` which shot you changed and why you think it was the one they meant. (12-04-2026: "camera two is not fully centered" was the two-shot, but v2 moved only Bill's camera, `02.mov`, and the two-shot stayed off.)
-3. Re-run only the steps the change affects. In a re-composited show, any take whose `in`/`out`, card or covers changed, and any take you added, needs `recomposite.py <showDir> --only <id>` (after `render_graphics.mjs` for a changed card); the build refuses a stale take and says which. Then rebuild to the new `brief.output` (step 7), run steps 8 and 9, and make a new poster at `brief.poster`.
-4. In `result.json`, set `reply` to one short paragraph for the producer saying what you changed (e.g. "Changed the Unity Day card's second line to …; rebuilt as v2"). If the request can't be done, explain why in `reply`, set `needsReview: true`, and still produce the render.
+3. Run `produce.py <job folder>` (step 6): it redoes only what your change touched and renders to the new `brief.output`. Look at the result (step 7), above all at what the producer asked for.
+4. Add what you changed to `decisions.json`, then finish with `--finish --poster <number> --reply "<text>"`. The reply is one short paragraph for the producer saying what you changed (e.g. "Changed the Unity Day card's second line to …; rebuilt as v2"). If the request can't be done, explain why in the reply, add a flagged decision, and still produce the render.
 5. **Remember:** if `brief.fix.remember` is true, also append one rule to `brief.houseRules`. Word it generally, so it applies to future shows (no show-specific timecodes), as the next numbered item.
 
 ## When the switcher misfired
@@ -368,7 +327,7 @@ uv run --with numpy --with pillow python $S/fixups.py under <overlay.mov> <recor
   - The hold must last until that frame, inclusive: frames = first clean frame − take in + 1.
   - Check with `sheet.py` that the held frame really is a two-shot. Off-by-one holds leave a single card frame, which rule 1 catches.
 - **A logo bug or graphic fired early over a clean set wall:** `patch` it with a clean plate from a nearby frame. Leave a few pixels of margin, because the patch is feathered inside its rectangle.
-- **An old graphic's last frames outlast the fresh one:** `under` puts the package overlay over a clean plate.
+- **An old graphic's last frames outlast the fresh one:** `under` puts the package overlay over a clean plate. It needs the overlay's clip first: `node $S/render_graphics.mjs <showDir> --only <overlay id>`.
 - **Frame by index:** always grab frames by index (`fixups.py grab`, `sheet.py`), never with an `ffmpeg -ss` time seek. A time seek once landed on the wrong frame.
 - **Record each fix-up** as a `fixup` decision.
 

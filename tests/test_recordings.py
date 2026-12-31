@@ -121,7 +121,6 @@ def test_separate_takes_are_separate_program_recordings(tmp_path):
     found = fs.detector(tmp_path / "show").detect([a, b])
     assert [(r["kind"], files_of(r)) for r in found.data["recordings"]] == [
         ("program", [("01.mov", "program", 0)]), ("program", [("02.mov", "program", 0)])]
-    assert fs.profiled == []  # single-file recordings need no picture profile
     assert found.decisions[-1]["detail"] == "2 recordings: r1 program, r2 program"
 
 
@@ -230,6 +229,44 @@ def test_portal_side_cameras_the_picture_clearly_contradicts_follow_the_picture(
     assert "set to R in the Portal" in detail and "used it as L" in detail
 
 
+def test_a_swap_completes_when_only_one_side_clearly_shows_the_other_camera(tmp_path):
+    base = speechy(60, seed=8)
+    fs = Files(tmp_path / "src")
+    m = fs.add(audio=clip(base, 1.0, 50), picture=["M"] * 25, role="M")
+    shows_r = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    # 12-09-2026's shares: reads as M on 59% of its frames and L on 41%, never as the R the Portal says
+    shows_l = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 15 + ["L"] * 10, role="R")
+    found = fs.detector(tmp_path / "show").detect([m, shows_r, shows_l])
+    roles = {name: role for name, role, _ in files_of(found.data["recordings"][0])}
+    assert roles == {"01.mov": "M", "02.mov": "R", "03.mov": "L"}
+    assert not found.needs_review
+    used = [d["detail"] for d in found.decisions if d["kind"] == "roles"]
+    assert len(used) == 2 and all("used it as" in d for d in used)
+
+
+def test_a_clash_that_is_not_a_swap_keeps_the_portal_roles(tmp_path):
+    base = speechy(60, seed=9)
+    fs = Files(tmp_path / "src")
+    m = fs.add(audio=clip(base, 1.0, 50), picture=["M"] * 25, role="M")
+    a = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    b = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 24 + ["L"], role="R")     # hardly ever shows L
+    found = fs.detector(tmp_path / "show").detect([m, a, b])
+    roles = {name: role for name, role, _ in files_of(found.data["recordings"][0])}
+    assert roles == {"01.mov": "M", "02.mov": "L", "03.mov": "R"}
+    assert found.needs_review and any("would clash" in d["detail"] for d in found.decisions)
+
+
+def test_a_swap_never_leaves_two_files_on_one_camera(tmp_path):
+    base = speechy(60, seed=10)
+    fs = Files(tmp_path / "src")
+    a = fs.add(audio=clip(base, 0.0, 50), picture=["R"] * 25, role="L")
+    b = fs.add(audio=clip(base, 0.5, 50), picture=["M"] * 15 + ["L"] * 10, role="R")
+    c = fs.add(audio=clip(base, 1.0, 50), picture=["R"] * 25, role="M")             # also shows R
+    found = fs.detector(tmp_path / "show").detect([a, b, c])
+    roles = [role for _, role, _ in files_of(found.data["recordings"][0])]
+    assert sorted(roles) == ["L", "M", "R"] and found.needs_review
+
+
 def test_a_portal_role_the_picture_only_leans_against_stays(tmp_path):
     base = speechy(60, seed=7)
     fs = Files(tmp_path / "src")
@@ -293,6 +330,22 @@ async def test_total_length_is_checked_across_recordings(tmp_path):
     with pytest.raises(JobFailed, match=r"Together, the recordings .*0:50"):
         await prepare_edit(Drive({"u0": b"a" * 10, "u1": b"b" * 10}), claim, JobPaths(tmp_path / "job"), run,
                            envelope=lambda p: None, profile=lambda p: Profile(()))
+
+
+@pytest.mark.parametrize("prof, role", [
+    (Profile(("M",) * 9, green=1.0), "M"),                       # 12-11-2026: only the center camera was recorded
+    (Profile(("M",) * 9), "program"),                            # a short switched pick-up of the open
+    (Profile(("M", "L", "M", "R") * 3, green=1.0), "program"),   # a switched green-screen program
+    (Profile(("L",) * 9, green=1.0), "program"),                 # a side camera alone can't be a multicam recording
+])
+def test_a_file_on_its_own_is_a_camera_only_when_it_is_a_green_two_shot(tmp_path, prof, role):
+    from editor.recordings import _File
+    file = tmp_path / "Center.mov"
+    file.touch()
+    detector = Detector(tmp_path / "show", profile=lambda p: prof)
+    one = _File(Candidate(file, file.name, "auto", 0), None)
+    detector._roles([one], [0])
+    assert one.role == role
 
 
 # ---- real files ------------------------------------------------------------------------------
@@ -386,3 +439,50 @@ def test_same_named_files_are_corrected_separately(tmp_path):
     found = fs.detector(tmp_path / "show").detect([m, a, b])
     roles = {n: r for n, r, _ in files_of(found.data["recordings"][0])}
     assert roles == {"01.mov": "M", "02.mov": "L", "03.mov": "R"}
+
+
+# ---- a dead mic ------------------------------------------------------------------------
+
+
+def test_a_centre_camera_with_a_dead_mic_joins_its_recording_and_borrows_the_sound(tmp_path):
+    files, talk = Files(tmp_path / "in"), speechy(50, 1)
+    cams = [files.add(audio=None, seconds=50.2, picture=("M",) * 20, name="Center.mov"),
+            files.add(audio=talk, picture=("L",) * 20), files.add(audio=talk, picture=("R",) * 20)]
+    found = files.detector(tmp_path / "show").detect(cams)
+    rec, = found.data["recordings"]
+    assert [f["role"] for f in rec["files"]] == ["M", "L", "R"] and rec["sound"] in ("L", "R")
+    assert found.needs_review and any("no sound" in d["detail"] for d in found.decisions if d["flagged"])
+
+
+def test_of_two_program_exports_the_one_with_sound_is_kept(tmp_path):
+    files = Files(tmp_path / "in")
+    silent = files.add(audio=None, seconds=50.2, name="silent.mov", role="program")
+    heard = files.add(audio=speechy(50, 1), name="heard.mov", role="program")
+    found = files.detector(tmp_path / "show").detect([silent, heard])
+    rec, = found.data["recordings"]
+    assert [Path(f["path"]).name for f in rec["files"]] == [heard.local.name]
+    assert any(d["kind"] == "skip" and "silent.mov" in d["detail"] and d["flagged"] for d in found.decisions)     # only its length says so
+
+
+def test_a_silent_file_of_another_length_stays_apart(tmp_path):
+    files = Files(tmp_path / "in")
+    found = files.detector(tmp_path / "show").detect([files.add(audio=None, seconds=80, picture=("M",) * 20),
+                                                      files.add(audio=speechy(50, 1), picture=("L",) * 20)])
+    assert len(found.data["recordings"]) == 2
+
+
+def test_silence_is_no_envelope(tmp_path):
+    from editor.sync import audio_envelope
+    quiet = np.zeros(SAMPLE_RATE * 3, np.float32).tobytes()
+    assert audio_envelope(tmp_path / "x.mov", lambda *a, **k: subprocess.CompletedProcess(a, 0, quiet, b"")) is None
+
+
+def test_a_take_hears_the_camera_the_recording_names():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".claude/skills/infocus-show/scripts"))
+    from common import segment_audio
+    files = [{"path": f"/{r}.mov", "role": r, "offsetFrames": n} for n, r in enumerate("MLR")]
+    rec = {"id": "r1", "kind": "multicam", "files": files}
+    seg = {"id": "a", "kind": "source", "recording": "r1", "cam": "R"}
+    assert segment_audio({"recordings": [rec]}, seg) == ("/M.mov", 0)
+    assert segment_audio({"recordings": [{**rec, "sound": "L"}]}, seg) == ("/L.mov", 1)

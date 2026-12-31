@@ -1,5 +1,6 @@
 """Shared paths, constants and EDL helpers for the InFocus show scripts (stdlib only)."""
 import datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -7,7 +8,6 @@ import sys
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 WHISPER_MODEL = os.path.expanduser("~/.cache/whisper-cpp/ggml-large-v3-turbo.bin")
-MATTER = os.path.join(SCRIPTS, "bin", "personmatte_video")
 
 W, H = 1920, 1080
 # TV screens on the 2026 Left/Right virtual sets, in 1080p frame pixels (2 px bleed included). The switcher's
@@ -194,9 +194,10 @@ def segment_source(edl, seg):
 
 
 def segment_audio(edl, seg):
-    """(file, frame offset) a source segment's sound comes from: the recording's M file, else its program file."""
+    """(file, frame offset) a source segment's sound comes from: the recording's M file, else its program file.
+    A recording whose M mic was dead names the camera to hear instead ("sound")."""
     rec = recording_of(edl, seg)
-    f = _file(rec, "M") or _file(rec, "program") or rec["files"][0]
+    f = _file(rec, rec.get("sound") or "M") or _file(rec, "M") or _file(rec, "program") or rec["files"][0]
     return expand(f["path"], edl), int(f.get("offsetFrames", 0))
 
 
@@ -255,6 +256,10 @@ def take_signature(show_dir, edl, seg):
               and o["covers"][0] < seg["out"] and o["covers"][1] >= seg["in"]]
     sig = {"recording": rid, "cam": seg.get("cam"), "in": seg["in"], "out": seg["out"], "card": seg.get("card"),
            "covers": covers, "theme": theme_name(edl)}
+    image = (seg.get("card") or {}).get("image")
+    if image and os.path.isfile(expand(image, edl)):                 # its content: a QR code made again keeps its name
+        with open(expand(image, edl), "rb") as f:
+            sig["image"] = hashlib.sha256(f.read()).hexdigest()[:16]
     if seg.get("seat"):                                              # only when set, so older plans still match
         sig["seat"] = seg["seat"]
     return json.loads(json.dumps(sig))
@@ -297,19 +302,19 @@ def probe(path):
 
 
 def ensure_matter():
-    """Compile the Apple Vision person-matte tool on first use."""
-    if not os.path.exists(MATTER):
-        os.makedirs(os.path.dirname(MATTER), exist_ok=True)
-        subprocess.run(["swiftc", "-O", os.path.join(SCRIPTS, "personmatte_video.swift"), "-o", MATTER], check=True)
-    return MATTER
+    return ensure_tool("personmatte_video")
 
 
 def ensure_tool(name):
-    """A Swift helper next to the scripts (anchor_matte, face_boxes, face_marks), compiled into bin/ on first use."""
-    exe = os.path.join(SCRIPTS, "bin", name)
-    if not os.path.exists(exe):
+    """A Swift helper next to the scripts, compiled into bin/ on first use and whenever its source is newer (an update
+    changed it). Built beside the old one and swapped in, so a helper that is running or half-built is never used."""
+    exe, source = os.path.join(SCRIPTS, "bin", name), os.path.join(SCRIPTS, f"{name}.swift")
+    if not os.path.exists(exe) or os.path.getmtime(source) > os.path.getmtime(exe):
         os.makedirs(os.path.dirname(exe), exist_ok=True)
-        subprocess.run(["swiftc", "-O", os.path.join(SCRIPTS, f"{name}.swift"), "-o", exe], check=True)
+        fresh = f"{exe}.{os.getpid()}"
+        subprocess.run(["swiftc", "-O", "-suppress-warnings", source, "-o", fresh], check=True)
+        os.replace(fresh, exe)
+        os.utime(exe)
     return exe
 
 

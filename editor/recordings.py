@@ -17,6 +17,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -32,6 +33,7 @@ PROFILE_EVERY_S = 2.0
 CAMERAS = ("M", "L", "R")
 AMBIGUOUS_RATIO = 1.5  # between this and MIN_CONFIDENCE: maybe the same recording
 SOLID_RATIO = 3.0  # grouped below this: grouped, but a person should check
+SAME_LENGTH_S = 0.5  # cameras started and stopped together are this close in length
 PROGRAM_FS_SHARE = 0.03
 PROGRAM_CUTS_PER_MIN = 2.0
 CAMERA_SHARE = 0.15  # a camera class counts as present in a feed above this share
@@ -56,6 +58,7 @@ class Candidate:
 class Profile:
     classes: tuple[str, ...]
     every_s: float = PROFILE_EVERY_S
+    green: float = 0.0  # share of frames that are a raw green screen
 
     def share(self, cls: str) -> float:
         return self.classes.count(cls) / len(self.classes) if self.classes else 0.0
@@ -113,7 +116,7 @@ def _rel(path: Path) -> str:
 
 
 def profile_with_skill(skill_scripts: Path, package_dir: Path, run=subprocess.run) -> Callable[[Path], Profile]:
-    """The real picture profile: the skill's classifier on one frame every 2 s (editor/frame_profile.py)."""
+    """The real picture profile: the skill's classifier on a keyframe every few seconds (editor/frame_profile.py)."""
     helper = Path(__file__).with_name("frame_profile.py")
 
     def profile(path: Path) -> Profile:
@@ -123,11 +126,11 @@ def profile_with_skill(skill_scripts: Path, package_dir: Path, run=subprocess.ru
         proc = run(cmd, capture_output=True, text=True, check=False, timeout=1800,
                    env={**os.environ, "INFOCUS_PACKAGE": str(package_dir)})
         try:
-            classes = json.loads(proc.stdout.strip().splitlines()[-1])
-        except (ValueError, IndexError):
+            found = json.loads(proc.stdout.strip().splitlines()[-1])
+            return Profile(tuple(found["classes"]), found["every_s"], found["green"])
+        except (ValueError, IndexError, KeyError, TypeError):
             print(f"frame profile failed for {path.name}: {proc.stderr[-300:]}", file=sys.stderr)
-            classes = []
-        return Profile(tuple(classes))
+            return Profile(())
 
     return profile
 
@@ -140,7 +143,7 @@ class Detector:
         self._show = show_dir
         self._run = run
         self._envelope = envelope or (lambda p: audio_envelope(p, run))
-        self._profile = profile or (lambda p: Profile(()))
+        self._profile = lru_cache(maxsize=None)(profile or (lambda p: Profile(())))
         self._conform = conform_to or (lambda src, dest: conform(src, dest, run))
         self._decisions: list[dict[str, Any]] = []
         self._skipped: list[dict[str, str]] = []
@@ -204,6 +207,9 @@ class Detector:
                     parent[find(j)] = find(i)
                 elif result.confidence >= AMBIGUOUS_RATIO:
                     maybe.append((i, j, result))
+        for i, j in self._silent_partners(files):
+            strong[(min(i, j), max(i, j))] = SyncResult(0.0, SOLID_RATIO)
+            parent[find(i)] = find(j)
         groups: dict[int, list[int]] = {}
         for i in range(len(files)):
             groups.setdefault(find(i), []).append(i)
@@ -214,6 +220,20 @@ class Detector:
                     "grouping", f"{files[i].cand.name} and {files[j].cand.name} might be the same recording "
                                 f"(weak audio match, ratio {result.confidence:.1f}); treated as separate", True))
         return [(members, {k: v for k, v in strong.items() if k[0] in members}) for members in groups.values()]
+
+    def _silent_partners(self, files: list[_File]) -> list[tuple[int, int]]:
+        """(silent file, the file it was recorded with): a camera whose mic was dead can't be matched by its sound,
+        but the switcher starts and stops the cameras together, so an equally long file was rolling with it."""
+        pairs = []
+        for i, f in enumerate(files):
+            if f.env is not None:
+                continue
+            gaps = sorted((abs(g.info.duration - f.info.duration), j) for j, g in enumerate(files) if g.env is not None)
+            if gaps and gaps[0][0] <= SAME_LENGTH_S:
+                pairs.append((i, gaps[0][1]))
+                self._flag("grouping", f"{f.cand.name} has no sound; lined it up with "
+                                       f"{files[gaps[0][1]].cand.name}, which is as long. Check its lip sync")
+        return pairs
 
     # ---- offsets and roles ----------------------------------------------------------
 
@@ -240,7 +260,7 @@ class Detector:
     def _roles(self, files: list[_File], members: list[int]) -> None:
         if len(members) == 1:
             f = files[members[0]]
-            f.role = f.cand.role if f.cand.role in ("program", *CAMERAS) else "program"
+            f.role = f.cand.role if f.cand.role in ("program", *CAMERAS) else self._lone_role(f)
             self._check_portal_cameras([f] if f.role in CAMERAS else [])
             return
         auto: list[tuple[_File, Profile]] = []
@@ -276,6 +296,16 @@ class Detector:
                 f.role = "program"
                 self._flag("roles", f"Couldn't tell which camera {f.cand.name} shows; used it as a program feed")
 
+    def _lone_role(self, f: _File) -> str:
+        """One file on its own is the switcher's program, unless it's a raw green-screen two-shot: that's the M camera
+        with the others not recorded (12-11-2026), and only camera files get keyed onto the set."""
+        prof = self._profile(f.cand.local)
+        if prof.green < CLEAR_MAJORITY or prof.share("M") < CLEAR_MAJORITY or prof.looks_program():
+            return "program"
+        self._decisions.append(_decision("roles", f"{f.cand.name} is a green-screen two-shot with no other camera "
+                                                  "recorded; used it as M", False))
+        return "M"
+
     def _check_portal_cameras(self, overridden: list[_File]) -> None:
         """A producer's camera role stands unless the feed's picture clearly shows another camera (e.g. L and R
         swapped in the Portal): then the picture wins, as long as no two files end up on one camera. Recorded,
@@ -289,8 +319,12 @@ class Detector:
             if ranking and ranking[0][0] != f.role and prof.share(ranking[0][0]) >= CLEAR_MAJORITY \
                     and shares.get(f.role, 0.0) < CONTRADICTED:
                 proposed[f.cand.local] = (f, ranking[0][0], shares.get(f.role, 0.0))
-        final = {f.cand.local: f.role for f in overridden} | {k: cam for k, (_, cam, _) in proposed.items()}
-        if len(set(final.values())) < len(final):
+        def roles(changes: dict) -> list[str]:
+            return [changes[f.cand.local][1] if f.cand.local in changes else f.role for f in overridden]
+
+        if len(set(roles(proposed))) < len(overridden):
+            proposed = self._complete_swaps(overridden, proposed)
+        if len(set(roles(proposed))) < len(overridden):
             for f, cam, _ in proposed.values():
                 self._flag("roles", f"{f.cand.name} was set to {f.role} in the Portal but shows camera {cam}; "
                                     "kept the Portal's role because the corrected roles would clash")
@@ -299,6 +333,22 @@ class Detector:
             self._decisions.append(_decision("roles", f"{f.cand.name} was set to {f.role} in the Portal but shows "
                                                       f"camera {cam} ({had:.0%} {f.role}); used it as {cam}", False))
             f.role = cam
+
+    def _complete_swaps(self, overridden: list[_File], proposed: dict[Path, tuple[_File, str, float]]
+                        ) -> dict[Path, tuple[_File, str, float]]:
+        """When one file clearly shows the camera another file was given, and that other file never shows its own
+        Portal camera but does show the first one's, the two were swapped: correct both (12-09-2026: Right.mov read
+        as M on 59% of its frames and L on 41%, too weak to be corrected on its own)."""
+        out = dict(proposed)
+        for f, cam, _ in proposed.values():
+            for other in overridden:
+                if other.role != cam:
+                    continue
+                prof = self._profile(other.cand.local)
+                had = dict(prof.camera_ranking()).get(cam, 0.0)
+                if had < CONTRADICTED and prof.share(f.role) >= CAMERA_SHARE:
+                    out[other.cand.local] = (other, f.role, had)
+        return out
 
     def _flag(self, kind: str, detail: str) -> None:
         self._review = True
@@ -337,9 +387,10 @@ class Detector:
 
     def _recording(self, files: list[_File], members: list[int], weakest: float) -> dict[str, Any]:
         group = [files[i] for i in members]
-        program_files = [f for f in group if f.role == "program"]
+        program_files = sorted((f for f in group if f.role == "program"), key=lambda f: f.env is None)  # heard ones first
         for extra in program_files[1:]:  # the same recording exported twice: keep the first
-            self._skip(extra.cand, f"another export of the same recording as {program_files[0].cand.name}", False)
+            self._skip(extra.cand, f"another export of the same recording as {program_files[0].cand.name}"
+                                   + (", going by its length: it has no sound" if extra.env is None else ""), extra.env is None)
             group.remove(extra)
         start = max(0.0, *(-f.offset_s for f in group))
         end = min(f.info.duration - f.offset_s for f in group)
@@ -356,7 +407,15 @@ class Detector:
         confidence = 1.0 if ratio == float("inf") else round(1 - 1 / ratio, 3)
         times = [f.cand.mtime for f in group if f.cand.mtime is not None]
         sort_key = (min(times) if times else float("inf"), min(f.cand.order for f in group))
-        return {"kind": kind, "frames": round((end - start) * FPS), "confidence": confidence, "files": entries,
+        main = next((k for k, f in enumerate(group) if f.role == "M"), None)
+        if main is None:
+            main = next((k for k, f in enumerate(group) if f.role == "program"), 0)
+        heard = next((f for f in group if f.env is not None), None)
+        sound = {}
+        if group[main].env is None and heard is not None:
+            sound = {"sound": heard.role}
+            self._flag("sound", f"{group[main].cand.name} has no sound; used {heard.cand.name}'s instead")
+        return {"kind": kind, "frames": round((end - start) * FPS), "confidence": confidence, "files": entries, **sound,
                 "_sort": sort_key, "_weak": len(group) > 1 and ratio < SOLID_RATIO}
 
     @staticmethod
@@ -364,7 +423,7 @@ class Detector:
         order = {"program": 0, "M": 1, "L": 2, "R": 3}
         files = sorted(rec["files"], key=lambda f: order[f["role"]])
         return {"id": rec["id"], "kind": rec["kind"], "frames": rec["frames"], "confidence": rec["confidence"],
-                "files": files}
+                "files": files, **({"sound": rec["sound"]} if "sound" in rec else {})}
 
 
 def structure_summary(recordings: Sequence[dict[str, Any]]) -> str:

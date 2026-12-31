@@ -23,7 +23,7 @@ The steps below run on every file chosen for the job (1–12):
 2. **Fingerprint each file:**
    - its duration
    - an 8 kHz mono audio envelope
-   - a picture profile: classify one frame every 2 s with `analyze.py`'s camera classifier into M, L, R, FS, BLACK or OTHER, then take the class histogram and the cut rate
+   - a picture profile: classify a keyframe every few seconds with `analyze.py`'s camera classifier into M, L, R, FS, BLACK or OTHER, then take the class histogram and the cut rate
      - a raw green-screen frame (no virtual set: green behind the anchors) is classed by where its people sit: two people M, one right of centre L, one left of centre R (`green_screen.green_camera`)
 3. **Group simultaneous files.** Cross-correlate every pair of envelopes. A strong peak (above the confidence ratio threshold) means the two files were recorded at the same time, and the peak position gives the offset. Connected groups are **recordings**.
 4. **Within a recording:**
@@ -144,6 +144,8 @@ The steps below run on every file chosen for the job (1–12):
     - the hand plan builds and passes verify, with every camera's sync really cross-checked
     - its cuts land within ±1 s of the switcher's, with the same cameras
   - **Golden:** `tests/test_golden.py::test_golden_multicam_switching_matches_the_switcher` runs the real agent on `golden/claim.json`. It must find both recordings with the right roles, keep offsets within 1 frame, match every switcher cut within ±1 s with the same cameras, and pass verify.
+- **A dead centre mic** (checked on 12-04 with Center.mov's sound removed): a track that never passes -60 dBFS has no envelope, since silence "matches" anything perfectly at offset 0. The camera joins the recording that is as long as it (within 0.5 s) at offset 0, flagged, and the recording's `"sound"` in `recordings.json` names the camera whose sound is used instead.
+- **Only the centre camera recorded** (12-11): a lone green-screen two-shot is camera M, not a program.
 - **Worker detection tests** (the worker's side):
   - 3 feeds with known offsets, recovered within 1 frame
   - a weak-correlation file, flagged

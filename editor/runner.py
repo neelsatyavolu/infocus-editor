@@ -21,8 +21,9 @@ from editor.joblog import describe_claim, describe_payload, describe_recordings,
 from editor.media import MediaError, probe
 from editor.portal import AuthError, Claim, UploadTarget, UploadTargets
 from editor.power import job_awake
+from editor.preflight import run_preflight
 from editor.prepare import JobFailed, Prepared, prepare_edit, read_prepared, touch
-from editor.progress import Reporter
+from editor.progress import Reporter, forwarding
 from editor.recordings import profile_with_skill
 from editor.sessions import JobCancelled, SessionsResult, run_sessions
 from editor.verify import Verdict, run_verify
@@ -43,6 +44,7 @@ class RunnerDeps:
     verify: Callable[..., Verdict] = run_verify
     sweep: Callable[[Path], Any] = kill_job_processes
     popen: Callable[..., subprocess.Popen] = subprocess.Popen
+    preflight: Callable[..., Any] = run_preflight
     envelope: Any = None  # audio envelope per file (editor.sync.audio_envelope unless a test supplies one)
     profile: Any = None  # picture profile per file (the skill's classifier unless a test supplies one)
     status_poll_s: float = 5.0
@@ -166,6 +168,11 @@ async def _run(deps: RunnerDeps, claim: Claim, cancel: asyncio.Event, reporter: 
     write_json_atomic(paths.brief, brief)
     log.info("brief.json written: %s (%s v%s, output %s)", paths.brief, claim.kind, claim.version, brief["output"])
 
+    if claim.kind == "edit":
+        async with forwarding(reporter, paths.status, deps.status_poll_s):
+            await deps.preflight(cfg, paths.root, cancel)
+        if cancel.is_set():
+            raise JobCancelled()
     sessions = await run_sessions(deps, claim, paths, brief, cancel, reporter)
     result = sessions.result
     if result is None:

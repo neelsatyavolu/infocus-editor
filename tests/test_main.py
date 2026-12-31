@@ -141,6 +141,7 @@ async def test_update_runs_before_claiming_and_restarts_on_success():
         return UpdateResult("updated", "v0.2.0", "Updated to v0.2.0.")
 
     w = worker(portal, lambda c, e: None, update=update)
+    await w.heartbeat_once()
     try:
         await w.step()
     except RestartForUpdate:
@@ -163,6 +164,7 @@ async def test_never_updates_mid_job():
         return "REVIEW"
 
     w = worker(portal, job, update=update)
+    await w.heartbeat_once()
     w._update_at = 0.0  # pretend the start-up check just ran
     w._s = LoopSettings(heartbeat_s=0.01, poll_s=0.01, doctor_s=1000, housekeeping_s=1000, update_s=0)
     await w.step()
@@ -184,6 +186,47 @@ async def test_pinned_target_from_the_heartbeat_and_failed_update_reported_in_he
     assert seen == ["v0.1.5"]
     last = portal.healths[-1]
     assert last.ok and last.problems[-1].startswith("Update to v0.1.5 failed")
+
+
+async def test_the_first_update_check_already_knows_the_portals_pin():
+    """12-31-2026: a Mac pinned to v0.3.0-rc.1 checked for updates before its first heartbeat, so it went back to the
+    newest release, saw the pin, updated again, and so on every 50 seconds."""
+    portal = FakePortal(target="v0.3.0-rc.1")
+    beat, seen = portal.heartbeat, []
+
+    async def slow_heartbeat(**kw):
+        await asyncio.sleep(0.05)
+        return await beat(**kw)
+
+    def update(target, problems):
+        seen.append(target)
+        return UpdateResult("current", target)
+
+    portal.heartbeat = slow_heartbeat
+    w = worker(portal, lambda c, e: None, update=update)
+    task = asyncio.create_task(w.serve())
+    await asyncio.sleep(0.3)
+    task.cancel()
+    assert seen and seen[0] == "v0.3.0-rc.1"
+
+
+async def test_no_update_check_until_the_portal_has_answered_or_an_hour_has_passed():
+    """With no answer the pin isn't known, and the newest release could be the one the pin is there to avoid. But a
+    release that broke the heartbeat has to be able to update itself away."""
+    portal, seen, now = FakePortal(), [], [0.0]
+
+    def update(target, problems):
+        seen.append(target)
+        return UpdateResult("current", target)
+
+    w = worker(portal, lambda c, e: None, update=update)
+    w._clock = lambda: now[0]
+    w._started = 0.0
+    await w.maybe_update()
+    assert seen == []
+    now[0] = 3601.0
+    await w.maybe_update()
+    assert seen == [None]
 
 
 def test_restart_for_update_exits_with_the_update_code(monkeypatch):

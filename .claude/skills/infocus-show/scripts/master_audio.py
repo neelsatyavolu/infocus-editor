@@ -5,6 +5,8 @@ build_ffmpeg.py puts these finished WAVs on the program audio, cut to picture. P
     room-noise reduction (a high-pass and RNNoise), then dynamic normalization (evens out quiet vs loud mics, even within a two-shot, without pumping room noise), a gentle 3:1 voice compressor (mics differ in crest factor: one anchor's peaks
     sat 8 dB over her average, the other's 14 dB, so a -6 dBFS peak alone left them 5 dB apart), a trim so every
     segment has the same integrated loudness, then a limiter at the peak ceiling so plosives/laughs never pass it
+    Before that voice_polish.py repairs a dead or backwards channel, and after the levelling it brings an off-tone
+    mic into the range of natural speech and holds down harsh "s" sounds and thumps; a good mic is left alone.
   - packages (file segments with "audio": "match"): matched to the anchors' loudness, then the same limiter
   - intro / outro music (other file segments): one static gain
 Then every segment, whatever its kind, gets one last static gain so its true peak (4x oversampled) sits exactly at
@@ -24,10 +26,12 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voice_polish  # noqa: E402
 from common import expand, fps_value, load_edl, probe, segment_audio  # noqa: E402
 
 SR = 48000
@@ -62,8 +66,12 @@ def filt(x, af):
 # A mic run too hot at the board records flat tops (11-18-2026: 5-20% of samples at 0 dBFS). adeclip rebuilds them;
 # at its default threshold it skips clipping that dense, t=1 catches it. Two passes with its default 55 ms window
 # rebuild clean speech clipped to 18% flat at 14.5 dB SNR, against 10.5 dB for one 20 ms pass (6% flat: 22.3 vs 17.5).
-DECLIP_PASS = "adeclip=w=55:o=75:a=8:t=1"
+# Windows that overlap by half do better than by 75% (0.3-3 dB on three shows' speech, at 6% and 20%) in half the time.
+DECLIP_PASS = "adeclip=w=55:o=50:a=8:t=1"
 DECLIP = f"{DECLIP_PASS},{DECLIP_PASS}"
+DECLIP_HOP = 1320          # samples between adeclip's windows (55 ms, half overlapping, at 48 kHz)
+DECLIP_PIECE, DECLIP_MARGIN = 72 * DECLIP_HOP, 8 * DECLIP_HOP       # about 2 s, with 0.2 s either side
+DECLIP_WORKERS = 8         # more don't help: the slower cores add nothing
 DECLIP_MIN_PCT = 0.05      # under this, a few flat samples are chance; leave the audio alone
 HOT_MIC_PCT = 1.0          # over this, warn that the mic gain was too hot
 
@@ -79,6 +87,7 @@ RNNOISE_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models
 # arnndn's output trails its input by 480 samples at 48 kHz (one 10 ms frame); afftdn's did by 25 ms and every anchor
 # segment came out late (12-04-2026). Pad the end by that much and drop it from the start.
 RNNOISE_DELAY = 480        # samples
+RNNOISE_FRAME = 480        # it works in whole frames, and leaves the rest of a part-filled last one as random memory
 
 
 def filter_path(path):
@@ -92,7 +101,18 @@ def denoise(x):
     """High-pass, then RNNoise. Comes out exactly as long as `x` and in sync with it."""
     chain = (f"{HIGHPASS},apad=pad_len={RNNOISE_DELAY},arnndn=m={filter_path(RNNOISE_MODEL)},"
              f"atrim=start_sample={RNNOISE_DELAY},asetpts=PTS-STARTPTS")
-    return fit(filt(x, chain), len(x))
+    whole = np.pad(x, ((0, -len(x) % RNNOISE_FRAME), (0, 0)))
+    return fit(filt(whole, chain), len(x))
+
+
+def declip(x):
+    """DECLIP over x, in pieces side by side: adeclip uses one core and is slow on dense clipping (several seconds
+    per second of sound). Pieces start on its window grid with a margin that is thrown away, so the result is the same to the sample."""
+    def piece(a):
+        start = max(0, a - DECLIP_MARGIN)
+        return filt(x[start:a + DECLIP_PIECE + DECLIP_MARGIN], DECLIP)[a - start:a - start + DECLIP_PIECE]
+    with ThreadPoolExecutor(min(DECLIP_WORKERS, os.cpu_count() or 1)) as pool:
+        return np.concatenate(list(pool.map(piece, range(0, len(x), DECLIP_PIECE))))
 
 
 def clipped_pct(x):
@@ -111,7 +131,10 @@ def loudness(x):
     return float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r)[-1])
 
 
+EDGE_S = 0.1                   # a segment's first and last moments, where the cut can click
 MAX_LIFT_DB = 6.0
+QUIET_LU = 1.5                 # how far under the loudness target a peaky take may stay (the check allows 2)
+MAX_PUSH_DB, PUSHES = 5.0, 4
 SILENT_LUFS = -60.0
 
 
@@ -125,11 +148,39 @@ def true_peak_db(x):
 
 def to_peak(x, peak_dbfs):
     """One static gain so the true peak sits at peak_dbfs. Cuts are unlimited; boosts stop at MAX_LIFT_DB.
+    The peak is read without the first and last EDGE_S (as verify_render.py reads it): a click where the take is cut
+    is held at the ceiling there instead of turning the whole take down.
     Returns (signal, gain in dB, whether the ceiling was reached)."""
-    gain = peak_dbfs - true_peak_db(x)
+    edge = int(EDGE_S * SR)
+    inside = x[edge:-edge] if len(x) > 4 * edge else x
+    gain = peak_dbfs - true_peak_db(inside)
     reached = gain <= MAX_LIFT_DB
     gain = min(gain, MAX_LIFT_DB)
-    return x * np.float32(10 ** (gain / 20)), gain, reached
+    out = x * np.float32(10 ** (gain / 20))
+    if inside is not x:
+        ceiling = np.float32(10 ** (peak_dbfs / 20))
+        out = np.concatenate([np.clip(out[:edge], -ceiling, ceiling), out[edge:-edge], np.clip(out[-edge:], -ceiling, ceiling)])
+    return out, gain, reached
+
+
+def level_speech(even, target, peak_dbfs):
+    """Speech, already evened out by LEVEL, brought to `target` LUFS under the ceiling. Returns (signal, trim in dB).
+    A take with sharp peaks loses part of its trim to the limiter and lands quiet (10-23-2026: -18.3 for -16, under
+    verify_render.py's floor), so it is pushed again, only until it's within QUIET_LU: more would squash the words."""
+    def at(trim):
+        return filt(even, f"volume={trim:.2f}dB,{limiter(peak_dbfs)}")
+    measured = loudness(at(0.0))
+    if measured <= SILENT_LUFS:
+        return at(0.0), 0.0
+    trim = target - measured
+    x, limit = at(trim), trim + MAX_PUSH_DB
+    for _ in range(PUSHES):
+        short = target - QUIET_LU - loudness(x)
+        if short <= 0 or trim >= limit:
+            break
+        trim = min(limit, trim + 1.5 * short + 0.2)            # the limiter takes about a third of it back
+        x = at(trim)
+    return x, trim
 
 
 def fit(x, n):
@@ -164,17 +215,16 @@ def main():
             audio, offset = segment_audio(edl, seg)     # the recording's M file, else its program file
             pan = pan_for(audio)
             start, dur = (seg["in"] + offset) / fps, frames / fps
-            raw = pcm(audio, start, dur, pan)
+            raw, wiring = voice_polish.live(pcm(audio, start, dur, pan))
             clipped = clipped_pct(raw)
             declipped = clipped >= DECLIP_MIN_PCT
             if declipped:
-                raw = filt(raw, DECLIP)
+                raw = declip(raw)
             raw = denoise(raw)
-            measured = loudness(filt(raw, f"{LEVEL},{limiter(cfg['peak_dbfs'])}"))
-            trim = cfg["dialogue_lufs"] - measured if measured > SILENT_LUFS else 0.0
-            x = filt(raw, f"{LEVEL},volume={trim:.2f}dB,{limiter(cfg['peak_dbfs'])}")
+            even, notes = voice_polish.polish(filt(raw, LEVEL))
+            x, trim = level_speech(even, cfg["dialogue_lufs"], cfg["peak_dbfs"])
         else:
-            clipped, declipped = 0.0, False
+            clipped, declipped, wiring, notes = 0.0, False, "", {}
             path = expand(seg["path"], edl)
             frames = round(float(probe(path)["format"]["duration"]) * fps)   # what the timeline will show
             dur = frames / fps
@@ -191,10 +241,12 @@ def main():
         peak = true_peak_db(x)
         report.append({"id": seg["id"], "file": out, "trim_db": round(float(trim), 2), "lift_db": round(float(lift), 2),
                        "lufs": round(loudness(x), 1), "peak_dbfs": round(peak, 1), "reached": bool(reached),
-                       "seconds": round(len(x) / SR, 3), "clipped_pct": round(clipped, 2), "declipped": declipped})
+                       "seconds": round(len(x) / SR, 3), "clipped_pct": round(clipped, 2), "declipped": declipped, **({"wiring": wiring} if wiring else {}), **notes})
         note = "" if reached else f"   ⚠️ can't reach {cfg['peak_dbfs']} dBFS within +{MAX_LIFT_DB:.0f} dB (near silence?)"
         if clipped >= HOT_MIC_PCT:
             note += f"   ⚠️ {clipped:.1f}% clipped in the recording (declipped): mic gain too hot at the board"
+        if wiring:
+            note += f"   ⚠️ {wiring} in the recording (repaired)"
         print(f"{seg['id']:22} trim {trim:+6.2f} dB  lift {lift:+5.2f} dB   {report[-1]['lufs']:6.1f} LUFS   "
               f"true peak {peak:5.1f} dBFS{note}", flush=True)
     with open(os.path.join(out_dir, "levels.json"), "w") as f:

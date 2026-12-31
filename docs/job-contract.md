@@ -86,6 +86,12 @@ The worker (`editor/`) and the autonomous skill (`.claude/skills/infocus-show/`)
 
 The JSON Schema is `tests/result.schema.json`.
 
+## prep.py and produce.py
+
+- **`prep.py <job_dir>`** runs before the agent starts (`editor/preflight.py`; edits only, never fixes). It writes `show/analysis/`, `show/edl-start.json` (the parts of the cut list that aren't judgment) and `show/analysis/prep.md` (what was found, what to look at, any step that failed). It never ends a job: the agent runs what's missing. It stops when the job is cancelled, and after 25 minutes.
+- **`produce.py <job_dir>`** is what the agent runs once `edl.json` is written: a check of the cut list, then graphics, mattes or re-composite, sound, render, `check_render.py`, `verify_render.py` and poster candidates. `show/check/steps.json` records what each output was made from, so a second run repeats only what changed. `show/check/produce.json` holds the outcome. Exit 0 = passed, 1 = a check failed, 2 = a step crashed.
+- **`produce.py <job_dir> --finish --poster <n> [--reply "…"]`** makes the poster and writes `result.json`.
+
 ## verify_render.py
 
 ```

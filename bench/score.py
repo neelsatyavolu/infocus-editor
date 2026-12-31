@@ -180,7 +180,13 @@ def cut_score(got: list[dict], want: list[dict], slack: int) -> tuple[float, lis
 
 
 def _files(recordings: list[dict]) -> dict[str, tuple[str, ...]]:
-    return {r["id"]: tuple(Path(f["path"]).name for f in r.get("files", [])) for r in recordings if "id" in r}
+    """Each recording's files. Cameras are listed in any order (it follows their labels, which a run may correct);
+    the parts of a joined recording play in the order given."""
+    out = {}
+    for r in (r for r in recordings if "id" in r):
+        names = [Path(f["path"]).name for f in r.get("files", [])]
+        out[r["id"]] = tuple(sorted(names) if r.get("kind") == "multicam" else names)
+    return out
 
 
 def recording_map(run_recordings: list[dict], key_recordings: list[dict]) -> dict[str, str]:

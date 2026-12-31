@@ -5,7 +5,7 @@ filmed on, and fit one scale + offset that seats them (seat.py). Then render eve
 processes: the theme's set, the fresh card (or the TV standby) on the TV, the anchors moved into their seats, and the
 table's front panel in front. build_ffmpeg.py reads the result instead of the recording, the card and the foreground.
 
-    uv run --with numpy --with opencv-python python recomposite.py <show_dir> [--only <take id>] [--workers N]
+    uv run --with numpy --with opencv-python python recomposite.py <show_dir> [--only <take id>[,<take id>…]] [--workers N]
 
 Writes Recomposite/<id> - Recomposite.mov per take, its before/after/alpha stills, and Recomposite/plan.json:
 {"theme", "seconds", "abandoned", "flag", "takes": [{"id", "recording", "cam", "recorded_theme", "green", "s", "tx",
@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -35,7 +36,9 @@ from anchor_alpha import (CARD_INK, POSE_MIN, alpha_for, arm_mask, behind_table,
 from common import (H, SCREENS, W, card_file, ensure_tool, fps_value, is_fixup, load_edl,  # noqa: E402
                     overlay_file, package_dir, recomposite_file, recording_of, seek_args, segment_source,
                     take_signature, theme_file, theme_name)
-from green_screen import ROI_PAD as GREEN_ROI_PAD, despill, green_alpha, is_green_take, key_lead  # noqa: E402
+import set_key  # noqa: E402
+from green_key import cut_out  # noqa: E402
+from green_screen import ROI_PAD as GREEN_ROI_PAD, green_alpha, is_green_take, key_lead, wears_green  # noqa: E402
 from seat import (LIP_PANEL, SCALE_RANGE, SHARE_PX, SHARE_SCALE, body_extent, edge_y, edges_touched, move_drop,  # noqa: E402
                   face_centres, fit, settle, share_transforms, spread_pairs)
 from virtual_set import SET_KEY, geometry, recorded_theme, set_image  # noqa: E402
@@ -47,6 +50,8 @@ MATTE_JUMP, MATTE_JUMP_SHARE = 0.25, 0.05     # a frame whose matte area is 25% 
 CLEAN_SHARE = 0.25                            # sample around old graphics only if this much of the take is free of them
 MAX_EMPTY_SHARE = 0.10                        # frames with no anchor at all (a switcher flash) are held, up to this
 SPLIT_FEATHER = 8                             # px the seam between a spread pair's two anchors fades over
+MEASURERS = 4                                 # takes, and frames of a take, measured side by side
+GREEN_MATTE_EVERY = 2                         # on a green screen Vision only says who to keep; the key makes the edge
 BOTTOM_CUT_PX = 16                            # source rows this near a green frame's bottom are where the camera cut
                                               # the anchor off: only those go behind the table's front panel
 COLOR = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
@@ -138,28 +143,34 @@ def over_budget(elapsed_s, frames_done, frames_total, budget_s=BUDGET_S):
     return 0 < frames_done < frames_total and elapsed_s / frames_done * frames_total > budget_s
 
 
+# The cameras record colour at half the picture's resolution (4:2:0). ffmpeg's default conversion repeats each colour
+# sample over a 2x2 block, which leaves a dotted outline where a red hat meets the green screen; this one interpolates.
+FULL_COLOR = "scale=flags=bicubic+full_chroma_int+full_chroma_inp,format=rgb24"
+
+
 def reader_args(path, first, count, fps, pix_fmt, vf=""):
     """ffmpeg args that write `count` raw frames of `path` from frame `first` exactly, by index. The seek lands a
     second early and trim picks the frame; the timestamps are reset and passed through, or the raw output fills the
     trimmed-off second by repeating its first frame."""
     pre, k = seek_args(first, fps)
-    chain = f"trim=start_frame={k},setpts=PTS-STARTPTS" + (f",{vf}" if vf else "")
+    chain = f"trim=start_frame={k},setpts=PTS-STARTPTS" + (f",{vf}" if vf else "") + (f",{FULL_COLOR}" if pix_fmt == "rgb24" else "")
     return ["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", chain, "-frames:v", str(count), "-fps_mode",
             "passthrough", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]
 
 
 def read_frame(path, frame, fps):
     pre, k = seek_args(frame, fps)
-    out = subprocess.run(["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", f"select=eq(n\\,{k})", "-frames:v", "1",
+    out = subprocess.run(["ffmpeg", "-v", "error", *pre, "-i", path, "-vf", f"select=eq(n\\,{k}),{FULL_COLOR}", "-frames:v", "1",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     if len(out) != W * H * 3:
         raise RuntimeError(f"frame {frame} is past the end of {path}")
     return np.frombuffer(out, np.uint8).reshape(H, W, 3)
 
 
-def vision_mattes(path, first, count, keep):
-    """Generator of Vision instance mattes (float 0..1) for file frames [first, first + count)."""
-    p = subprocess.Popen([ensure_tool("anchor_matte"), path, str(first), str(count), str(keep)],
+def vision_mattes(path, first, count, keep, every=1):
+    """Generator of Vision instance mattes (float 0..1) for file frames [first, first + count);
+    `every` = 2 repeats each matte once."""
+    p = subprocess.Popen([ensure_tool("anchor_matte"), path, str(first), str(count), str(keep), str(every)],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         while True:
@@ -316,15 +327,15 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     fps = fps_value(edl["fps"])
     cam = seg["cam"]
     keep = 2 if cam == "M" else 1
-    frames, mats, pngs = [], [], []
+    pngs = []
     picks = sample_frames(seg["in"], seg["out"], [(a, b) for a, b, _ in old_graphic_boxes(show_dir, edl, seg)],
                           SAMPLES)
-    for i, t in enumerate(picks):
-        f = t + offset
-        frames.append(read_frame(path, f, fps))
-        mats.append(next(vision_mattes(path, f, 1, keep)))
+    with ThreadPoolExecutor(MEASURERS) as pool:
+        frames = list(pool.map(lambda t: read_frame(path, t + offset, fps), picks))
+        mats = list(pool.map(lambda t: next(vision_mattes(path, t + offset, 1, keep)), picks))
+    for i, f in enumerate(frames):
         pngs.append(os.path.join(tmp, f"{seg['id']}-{i}.png"))
-        cv2.imwrite(pngs[-1], cv2.cvtColor(frames[-1], cv2.COLOR_RGB2BGR))
+        cv2.imwrite(pngs[-1], cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
     idx = usable(mats)
     frames, mats, pngs = [frames[i] for i in idx], [mats[i] for i in idx], [pngs[i] for i in idx]
     picks = [picks[i] for i in idx]
@@ -336,7 +347,8 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     plate = set_image(cam, recorded, pkg) if recorded is not None else None
     found_boxes = [r for b in boxes for r in b]
     chin = float(np.median([r[1] + r[3] for r in found_boxes])) if found_boxes else H / 2
-    alphas = [green_alpha(f, vis, key) if green else alpha_for(f, vis, plate, cam, chin) for f, vis in zip(frames, mats)]
+    clothes = green and wears_green(frames, [green_alpha(f, vis, key) for f, vis in zip(frames, mats)])
+    alphas = [green_alpha(f, vis, key, clothes) if green else alpha_for(f, vis, plate, cam, chin) for f, vis in zip(frames, mats)]
     touch = edges_touched([np.maximum(vis, a) for vis, a in zip(mats, alphas)])
     geom = geometry(cam, theme)
     poses = [arm_poses(path, t + offset, 1)[0] for t in picks]
@@ -351,7 +363,7 @@ def measure(edl, seg, theme, pkg, tmp, show_dir=""):
     heights = [r[3] for b in boxes if len(b) >= keep for r in sorted(b, key=lambda r: -r[2])[:keep]]
     wanted = geom["seats"]["h"] / float(np.median(heights)) if heights else None
     return {"id": seg["id"], "recording": recording_of(edl, seg)["id"], "cam": cam, "recorded_theme": recorded,
-            "green": green, "key": key, "pair": pair, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
+            "green": green, "key": key, "clothes": clothes, "pair": pair, "s": s, "tx": tx, "ty": ty, "note": note, "tight": bool(touch["bottom"]), "chin": chin,
             "found": sum(len(b) >= keep for b in boxes), "samples": len(idx), "wanted": wanted}
 
 
@@ -376,11 +388,12 @@ def render_chunk(job):
     mx, my = (X - tx) / s, (Y - ty) / s
     rows = np.arange(H, dtype=np.float32)[:, None]
     panel = edge_y(job["desk_lip"], np.arange(W, dtype=np.float32))[None, :] + LIP_PANEL
-    table = cv2.GaussianBlur(np.clip(rows - panel + 1, 0, 1), (0, 0), 1)[..., None]
+    table = cv2.GaussianBlur(np.clip(rows - panel + 1, 0, 1).astype(np.float32), (0, 0), 1)[..., None]    # (32-bit: speed)
 
     raw = subprocess.Popen(reader_args(path, lo, total, fps, "rgb24"), stdout=subprocess.PIPE)
+    # Arms are looked for where they're used: under the table's edge, and when one anchor is moved on their own.
     pose = subprocess.Popen([ensure_tool("arm_poses"), path, str(lo), str(total)], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
+                            stderr=subprocess.DEVNULL, text=True) if job.get("split") or not job["green"] else None
     back = np.asarray(job["desk_back"], np.float32)
     card = tv = None
     if cam in SCREENS:
@@ -402,11 +415,11 @@ def render_chunk(job):
         return cleans[ref]
 
     def mattes():
-        for vis in vision_mattes(path, lo, total, job["keep"]):
+        for vis in vision_mattes(path, lo, total, job["keep"], GREEN_MATTE_EVERY if job["green"] else 1):
             b = raw.stdout.read(W * H * 3)
             if len(b) < W * H * 3:
                 return
-            line = pose.stdout.readline()
+            line = pose.stdout.readline() if pose else ""
             pending.append((np.frombuffer(b, np.uint8).reshape(H, W, 3), json.loads(line) if line.strip() else []))
             yield vis
 
@@ -442,10 +455,19 @@ def render_chunk(job):
             y0, y1, x0, x1 = box
             crop = (slice(y0, y1), slice(x0, x1))
             if job["green"]:
-                a = green_alpha(f[crop], vis[crop], job["key"])
+                share, a = cut_out(f[crop], vis[crop], job["key"], job["clothes"])
             else:
                 a = alpha_for(f[crop], vis[crop], plate[crop] if known else None, cam, job["chin"], origin=(y0, x0),
                               tex=tex[crop] if known else None)
+                share = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
+                up = np.clip((job["chin"] + 80 - np.arange(y0, y1, dtype=np.float32)) / 80, 0, 1)[:, None]
+                sky = set_key.cut_out(f[crop], a, vis[crop], behind[crop], up) if known else None
+                if sky is not None:                                 # hair filmed against the window
+                    a = a.copy()
+                    hair, thin, w, at = sky
+                    share[at] += (hair - share[at]) * w[..., None]
+                    a[at] += (thin - a[at]) * w
+            whole = a
             a, area = cut_and_measure(a, [(bx0 - x0, by0 - y0, bx1 - x0, by1 - y0) for bx0, by0, bx1, by1 in olds])
             # The table top goes in front: under its back edge (where it lands once moved) only arms and hands stay.
             # On a green screen the real table already hides the body: what's below it is on the table top, and the
@@ -454,10 +476,7 @@ def render_chunk(job):
                 xs = np.arange(x0, x1, dtype=np.float32)
                 edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
                 a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
-            if job["green"]:
-                fg = despill(f[crop], a).astype(np.float32) * a[..., None]
-            else:
-                fg = (unmix(f[crop], a, behind[crop]) if known else f[crop].astype(np.float32)) * a[..., None]
+            fg = share if a is whole else share * (a / np.maximum(whole, 1e-4))[..., None]     # less where it was cut
             sp = job.get("split")
             mv = moving_mask(people, a.shape, (y0, x0), sp) if sp else None
             layers = [(fg, a, 0.0, 0.0)] if mv is None else [
@@ -540,7 +559,7 @@ def take_jobs(edl, show_dir, seg, entry, theme, pkg, workers, tmp):
     for i, (first, count) in enumerate(chunks(n, workers)):
         jobs.append({"path": path, "fps": fps_value(edl["fps"]), "rate": edl["fps"], "first": start + first,
                      "count": count, "cam": cam, "keep": 2 if cam == "M" else 1, "recorded": entry["recorded_theme"],
-                     "green": entry.get("green", False), "key": entry.get("key"),
+                     "green": entry.get("green", False), "key": entry.get("key"), "clothes": entry.get("clothes", True),
                      "theme": theme, "pkg": pkg, "s": entry["s"], "tx": entry["tx"], "ty": entry["ty"],
                      "split": entry.get("split"), "chin": entry["chin"], "desk_lip": geometry(cam, theme)["desk_lip"],
                      "desk_back": geometry(cam, theme)["desk_back"], "card": card,
@@ -718,7 +737,7 @@ def main(argv):
     workers = int(argv[argv.index("--workers") + 1]) if "--workers" in argv else max(2, (os.cpu_count() or 4) // 2)
     edl = load_edl(show_dir)
     theme, pkg = theme_name(edl), package_dir(edl)
-    takes = [s for s in edl["segments"] if s["kind"] == "source" and (only is None or s["id"] == only)]
+    takes = [s for s in edl["segments"] if s["kind"] == "source" and (only is None or s["id"] in only.split(","))]
     if not takes:
         raise SystemExit(f"no source take{' ' + only if only else ''} in edl.json")
     check_inputs(show_dir, edl, takes, theme, pkg)
@@ -730,7 +749,11 @@ def main(argv):
             old = json.load(f)
     tmp = tempfile.mkdtemp(prefix="recomposite-")
     try:
-        entries = seat_takes([measure(edl, seg, theme, pkg, tmp, show_dir) for seg in takes], old, only, theme)
+        for name in ("anchor_matte", "face_boxes", "arm_poses"):
+            ensure_tool(name)                                # once, before the measurers all want them
+        with ThreadPoolExecutor(MEASURERS) as pool:
+            measured = list(pool.map(lambda seg: measure(edl, seg, theme, pkg, tmp, show_dir), takes))
+        entries = seat_takes(measured, old, only, theme)
         entries = apply_seats(entries, {s["id"]: s for s in takes}, lambda cam: geometry(cam, theme)["desk_back"])
         if look:
             e = entries[0]

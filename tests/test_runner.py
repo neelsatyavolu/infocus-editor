@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 import subprocess
 from pathlib import Path
 
@@ -187,6 +188,10 @@ class FakePopen:
         return 0
 
 
+async def no_preflight(cfg, job_dir, cancel):
+    return True
+
+
 def deps_for(tmp_path, agent, *, portal=None, verdicts=None, run=None, timeout=75, kind="dedicated", drive=None):
     cfg = make_config(tmp_path, run_timeout_minutes=timeout, machine_kind=kind)
     verdicts = list(verdicts or [])
@@ -198,7 +203,7 @@ def deps_for(tmp_path, agent, *, portal=None, verdicts=None, run=None, timeout=7
     pool = BackendPool(agents, ["claude", "codex", "grok"])
     return RunnerDeps(cfg=cfg, portal=portal or FakePortal(), drive=drive or FakeDrive(), pool=pool,
                       run=run or FakeRun(), verify=verify, sweep=Sweep(), popen=FakePopen, status_poll_s=0.01,
-                      envelope=lambda path: None, profile=lambda path: Profile(()))
+                      preflight=no_preflight, envelope=lambda path: None, profile=lambda path: Profile(()))
 
 
 async def test_happy_path_uploads_to_the_brief_paths_and_completes(tmp_path):
@@ -805,3 +810,28 @@ async def test_picked_intros_reach_the_brief_and_unsafe_names_are_dropped(tmp_pa
     await run_job(deps, claim)
     written = json.loads((deps.cfg.work_root / f"{DATE}-j1" / "brief.json").read_text())
     assert written["intros"] == {"christmas": "InFocus Intro Christmas 2026 - Collage (new music).mp4"}
+
+
+async def test_an_edit_is_prepared_before_the_agent_and_a_fix_is_not(tmp_path):
+    order = []
+
+    async def preflight(cfg, job_dir, cancel):
+        assert (job_dir / "brief.json").exists()
+        order.append("prep")
+        return False                                    # a failed prep never ends the job
+
+    agent = FakeAgent(lambda d, c: order.append("agent") or finish(d))
+    deps = replace(deps_for(tmp_path, agent), preflight=preflight)
+    assert (await run_job(deps, edit_claim())).status == "REVIEW"
+    assert order == ["prep", "agent"]
+
+
+async def test_a_cancel_during_the_preparation_never_starts_the_agent(tmp_path):
+    started = []
+
+    async def preflight(cfg, job_dir, cancel):
+        cancel.set()
+
+    deps = replace(deps_for(tmp_path, FakeAgent(lambda d, c: started.append(1))), preflight=preflight)
+    assert (await run_job(deps, edit_claim())).status == "CANCELLED"
+    assert started == []

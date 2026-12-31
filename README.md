@@ -32,8 +32,9 @@ Portal  ── claim / heartbeat / progress / complete ──►  this worker (l
 | `editor/link.py`, `editor/commands.py`, `editor/service.py` | Linking by device code; Portal commands (health check, update, restart, repair, log); restarting and reloading the launchd agent. |
 | `editor/power.py`, `editor/logs.py` | Job-length sleep assertion on personal computers; scrubbed log tail. |
 | `editor/joblog.py`, `editor/scrub.py`, `editor/debugbundle.py` | The per-job log and agent transcripts; secret scrubbing for every log; the debug bundle uploaded after each run. |
-| `editor/runner.py`, `editor/sessions.py` | One job: prepare → agent sessions → verify → check the output → upload → complete. Also handles cancel, the 75-minute limit and falling back to the next AI account. |
+| `editor/runner.py`, `editor/sessions.py` | One job: prepare → `prep.py` → agent sessions → verify → check the output → upload → complete. Also handles cancel, the 75-minute limit and falling back to the next AI account. |
 | `editor/backends/` | One interface over `claude.py` (Agent SDK + OAuth token), `codex.py` (`codex exec --json`) and `grok.py` (`grok -p`). `guard.py` holds the rules that keep agents away from root; `proc.py` runs a CLI in its own process group. |
+| `editor/preflight.py` | Runs the skill's `prep.py` before the agent starts, so the analysis is waiting for it. Never fails a job. |
 | `editor/pairing.py`, `editor/connect.py` | Connecting an AI account: the Mac's key pair and credential install; `connect` signs in on a producer's computer. |
 | `editor/prepare.py`, `editor/recordings.py` | Downloads, then works out what the files are from their content (names and times can't be trusted): SD files, duplicates and Ignore'd files are skipped; files whose audio correlates are one recording; a program feed vs M/L/R cameras comes from the skill's frame classifier (`editor/frame_profile.py`); a role set in the Portal overrides. Writes `show/recordings.json`; recordings are never joined. |
 | `editor/sync.py` | 1 kHz audio envelopes and FFT cross-correlation with a peak-ratio confidence. |

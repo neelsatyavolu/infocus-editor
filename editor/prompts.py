@@ -18,7 +18,7 @@ UNATTENDED = (
 
 FALLBACK_PREFACE = (
     "This continues an earlier edit in a new session. If the show folder already has work in it, read "
-    "edl.json and README.md in the show folder and `decisions` in result.json in the job folder before "
+    "edl.json and decisions.json in the show folder and result.json in the job folder before "
     "changing anything, so you keep every earlier decision.\n\n"
 )
 
@@ -41,7 +41,8 @@ def quote(tag: str, text: str) -> str:
 def edit_prompt(job_dir: Path, note: str | None) -> str:
     prompt = (
         f"Run the infocus-show skill in autonomous mode on the job in `{job_dir}`. "
-        "Inputs are in `brief.json`; write `result.json` when done."
+        "Inputs are in `brief.json`; write `result.json` when done. The recordings are already analyzed: "
+        "`show/analysis/prep.md` says what was found (if it's missing, run the skill's prep.py)."
     )
     if note:
         prompt += ("\n\nThe producer asked for this edit to be redone, with this note. Apply it:\n"

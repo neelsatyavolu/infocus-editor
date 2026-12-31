@@ -5,8 +5,8 @@ front of a chroma-key green. There's no picture of the set in them at all, so th
 - is_green: whether a frame (or a take's background) is a green screen
 - green_camera: which camera a green frame is from, by where the people sit (two: M; one on the right: L, whose TV
   is on the left; one on the left: R)
-- green_alpha / despill: the anchors' alpha by chroma key, limited to the people Vision found, and the green spill
-  pulled out of their edges
+- green_alpha: the anchors' alpha by chroma key, limited to the people Vision found. It says where they are, for
+  seating them; the cut-out that's rendered is green_key.py's
 
 Tuned on the first real green-screen recording (InFocus Show 11-20-2026, three cameras at a green table): its key
 leads by about 50-60 and the tablecloth, lit brighter, by about 80.
@@ -40,8 +40,9 @@ CORE_PX = 25                  # this far inside Vision's matte, whatever isn't n
 CLOTH_REL = 0.7               # clothes), so the key's soft ramp only shapes the outline, not the clothes inside it
 EDGE_R, EDGE_EPS = 3, 1e-4     # guided filter that snaps the key's edge to the picture (the camera's 4:2:0 chroma
                                # leaves a blocky, speckled edge in curly hair otherwise)
+PAIR_WIDTH = 0.62       # a blob this wide is two anchors touching: one spans up to 0.53, two 0.72 or more (12-04 to 12-11-2026)
 PERSON_SHARE = 0.02            # of the frame: a non-key blob at least this big is a person
-TOP_MARGIN = 0.03              # of the height: a blob reaching higher than this is studio clutter, not a seated anchor
+TOP_MARGIN = 0.005             # of the height: a blob reaching higher than this is studio clutter, not a seated anchor
 NEAR_PX = 31                   # how far past Vision's matte the key may still find hair and edges
 ATTACH_PX = 181              # a non-key part joined to an anchor is theirs this far past Vision's matte: Vision leaves
                              # out a Santa hat's tail and pom-pom (12-02-2026), which the key alone sees plainly
@@ -119,7 +120,8 @@ def is_green_take(frames, masks=None):
 
 
 def people(f):
-    """Centre x (0..1 of the width) of each person-sized blob that isn't key, left to right. A blob reaching the
+    """Centre x (0..1 of the width) of each person-sized blob that isn't key, left to right. Two anchors who touch
+    make one wide blob, which counts as both. A blob reaching the
     top of the frame is clutter beside the green screen (a light, a flat), never a seated anchor with headroom."""
     h, w = f.shape[:2]
     solid = (~key_mask(f)).astype(np.uint8)
@@ -129,7 +131,8 @@ def people(f):
     out = []
     for i in range(1, n):
         if stats[i, cv2.CC_STAT_AREA] >= PERSON_SHARE * h * w and stats[i, cv2.CC_STAT_TOP] > TOP_MARGIN * h:
-            out.append(float(cents[i][0]) / w)
+            x, wide = float(cents[i][0]) / w, stats[i, cv2.CC_STAT_WIDTH] / w
+            out += [x - wide / 4, x + wide / 4] if wide > PAIR_WIDTH else [x]
     return sorted(out)
 
 
@@ -164,14 +167,17 @@ def dark_cloth(frame, rel):
     return 1 - np.clip((g - lo) / (hi - lo), 0, 1)
 
 
-def green_alpha(frame, vis, key=None):
+def green_alpha(frame, vis, key=None, clothes=True):
     """Anchor alpha (0..1) on a green-screen frame. The key decides the edge (hair, fingers, soft focus); Vision's
     matte `vis` (0..1) decides who is kept (anchors, not crew or clutter beside the screen), and deep inside it the
     anchor stays where the key would eat dark green clothes, but not where the picture is plainly the key (between
     the arms, the tablecloth). The edge is then snapped to the picture. `key` is the take's key_lead (else this
-    frame's)."""
+    frame's); `clothes` is whether anyone wears green (wears_green): when nobody does, dark green inside an anchor is
+    the key in shadow (between an arm and the body), not cloth."""
     rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
-    rel = np.maximum(rel * (1 - dark_cloth(frame, rel) * ((vis > 0.5) & (rel < KEY_HI))), shadow(frame, vis))
+    if clothes:
+        rel = rel * (1 - dark_cloth(frame, rel) * ((vis > 0.5) & (rel < KEY_HI)))
+    rel = np.maximum(rel, shadow(frame, vis))
     a_key = 1 - np.clip((rel - KEY_LO) / (KEY_HI - KEY_LO), 0, 1)
     near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), np.ones((NEAR_PX, NEAR_PX), np.uint8)),
                       attached(rel, vis))
@@ -184,25 +190,24 @@ def green_alpha(frame, vis, key=None):
     return np.clip(guided(frame, a, r=EDGE_R, eps=EDGE_EPS), 0, 1).astype(np.float32)
 
 
+GREEN_CLOTHES = 0.03           # share of the solid anchors from which somebody is wearing green
 CLOTH_CHROMA = (0.32, 0.4)     # green's rise over red and blue's mean, per unit of brightness: spill on a white shirt
 CLOTH_LUMA = (30, 45)          # or skin is under 0.3, a green knit 0.43 to 0.87 (12-11-2026); and clothes are
                                # brighter than spill-lit dark hair
 
 
-def despill(frame, a):
-    """The frame with green spill pulled out of the whole anchor: green no higher than the average of red and blue
-    (the brighter of them would leave a teal edge on a navy shirt). The green screen and tablecloth bounce light onto
-    hands, forearms and the underside of hair, not just the edge. Skin, hair, greys and dark clothes (green at or
-    below that average) are untouched. Clothes that are green themselves (far greener than spill makes anything, and
-    not dark) keep their colour inside the anchor; at its soft edge they're despilled like the rest."""
-    out = frame.copy()
+def cloth_green(frame):
+    """0..1 per pixel: far greener than spill makes anything, and not dark: clothes that are green themselves."""
     f = frame.astype(np.float32)
-    g, rb = f[..., 1], (f[..., 0] + f[..., 2]) / 2
     luma = f.mean(axis=2)
-    chroma = (g - rb) / np.maximum(luma, 1.0)
-    keep = (np.clip((chroma - CLOTH_CHROMA[0]) / (CLOTH_CHROMA[1] - CLOTH_CHROMA[0]), 0, 1)
+    chroma = (f[..., 1] - (f[..., 0] + f[..., 2]) / 2) / np.maximum(luma, 1.0)
+    return (np.clip((chroma - CLOTH_CHROMA[0]) / (CLOTH_CHROMA[1] - CLOTH_CHROMA[0]), 0, 1)
             * np.clip((luma - CLOTH_LUMA[0]) / (CLOTH_LUMA[1] - CLOTH_LUMA[0]), 0, 1))
-    keep = cv2.GaussianBlur(keep.astype(np.float32), (5, 5), 0) * (a >= 0.98)
-    pulled = np.minimum(g, np.floor(rb))
-    out[..., 1] = np.where(a > 0.01, np.round(pulled + keep * (g - pulled)), g).astype(out.dtype)
-    return out
+
+
+def wears_green(frames, alphas):
+    """Whether an anchor in these frames wears green: enough of the solid anchors is cloth_green. Spill on hands and
+    sleeves is at most 1.1% of them, a green sweater on one of two anchors 5.5% (12-04 to 12-11-2026)."""
+    shares = [float(((cloth_green(f) > 0.5) & (a >= 0.98)).sum()) / max(1, int((a >= 0.98).sum()))
+              for f, a in zip(frames, alphas)]
+    return bool(shares) and float(np.median(shares)) >= GREEN_CLOTHES

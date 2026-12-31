@@ -19,7 +19,7 @@ Rules (frames are render frames for 1, source frames for 2-4):
                      segment has a card
   5 intro_outro      the show opens with the package intro and ends with the package outro, and no take reaches
                      into the switcher's own intro or end card
-  6 audio            every segment's true peak is -6.0 ±0.3 dBFS; anchor segments sit within 1 dB of the dialogue
+  6 audio            every segment's true peak is -6.0 dBFS (0.3 dB either way); anchor segments sit within 1 dB of the dialogue
                      loudness (plus whatever master_audio.py had to lift them to reach the peak)
   7 basics           video + audio, 1920x1080 at the edl rate, as many frames as layout.json says (±2)
   8 side_set         every L/R take shows its side set (TV detected) in the render and carries a fresh card
@@ -27,11 +27,16 @@ Rules (frames are render frames for 1, source frames for 2-4):
  10 av_sync          multicam: on every camera, the render's sound lines up with that feed's own sound within
                      1 frame (cross-checks the sync offsets in edl "cameras")
  11 recording_range  every take lies inside its recording (a take never spans two recordings)
+ 12 set              re-composited shows: every take is on the show's set
+ 13 cut_in_speech    no take starts or ends while somebody is talking (a camera change that carries straight on is
+                     not a cut in the sound)
 """
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -44,8 +49,10 @@ from common import (FOLLOW_BOX, H, NAMEBAR_BAND, W, expand, fps_value, is_fixup,
                     picked_intro, recordings, seek_args, segment_source, stale_takes, THEMES, theme_name)
 
 RULES = {1: "switcher_frames", 2: "cover_span", 3: "cover_shape", 4: "uncovered", 5: "intro_outro", 6: "audio",
-         7: "basics", 8: "side_set", 9: "shot_length", 10: "av_sync", 11: "recording_range", 12: "set"}
+         7: "basics", 8: "side_set", 9: "shot_length", 10: "av_sync", 11: "recording_range", 12: "set", 13: "cut_in_speech"}
 MIN_SHOT_S = 1.5
+SCAN_PART = 600          # render frames one process classifies at a time
+CUT_SPEECH_TOL_S = 0.12   # rule 13: how far inside a speech run a cut may land (the runs are measured in 0.05 s steps)
 SIDE_SHARE = 0.9     # rule 8: share of a take's frames that must show its side set
 SYNC_SR = 8000       # rule 10 analysis rate
 SYNC_SEARCH = 6      # rule 10: frames searched either way
@@ -153,32 +160,39 @@ def overlay_regions(edl, layout, show_dir):
 
 def render_cams(render, edl, layout, show_dir):
     """Camera class of every render frame inside a source take: {take id: [class, ...]} ("missing" past the end).
-    The edit's own overlays are left out of each frame they're on."""
+    The edit's own overlays are left out of each frame they're on. The takes are read in parts, side by side."""
     segs = [s for s in layout["segments"] if s["kind"] == "source" and s["rec_out"] > s["rec_in"]]
     if not segs:
         return {}
     regions = overlay_regions(edl, layout, show_dir)
+    parts = [(s["id"], a, min(a + SCAN_PART, s["rec_out"])) for s in segs for a in range(s["rec_in"], s["rec_out"], SCAN_PART)]
+    jobs = [(render, fps_value(edl["fps"]), a, b, package_dir(edl), [r for r in regions if r[0] < b and r[1] > a])
+            for _, a, b in parts]
+    cams = {s["id"]: [] for s in segs}
+    with multiprocessing.get_context("spawn").Pool(min(len(jobs), max(2, (os.cpu_count() or 4) // 2))) as pool:
+        for (sid, _, _), seen in zip(parts, pool.map(classes_between, jobs, chunksize=1)):
+            cams[sid] += seen
+    return cams
 
-    def ignore(t):
-        on = [m for a, b, m in regions if a <= t < b]
-        return np.logical_or.reduce(on) if on else None
-    mid = middle_set(package_dir(edl))
-    expr = "+".join(f"between(n\\,{s['rec_in']}\\,{s['rec_out'] - 1})" for s in segs)
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", render, "-vf", f"select='{expr}',scale={SW}:{SH}:flags=area",
-                          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                         stdout=subprocess.PIPE)
-    size = SW * SH * 3
-    cams = {}
-    for s in segs:
-        seen = []
-        for t in range(s["rec_in"], s["rec_out"]):
-            buf = p.stdout.read(size)
-            seen.append(classify(np.frombuffer(buf, np.uint8).reshape(SH, SW, 3), mid, ignore(t)) if len(buf) == size
-                        else "missing")
-        cams[s["id"]] = seen
+
+def classes_between(job):
+    """Camera class of render frames [a, b)."""
+    render, fps, a, b, package, regions = job
+    cv2.setNumThreads(1)
+    mid = middle_set(package)
+    pre, skip = seek_args(a, fps)
+    p = subprocess.Popen(["ffmpeg", "-v", "error", *pre, "-i", render, "-vf",
+                          f"select=gte(n\\,{skip}),scale={SW}:{SH}:flags=area", "-frames:v", str(b - a),
+                          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    size, seen = SW * SH * 3, []
+    for t in range(a, b):
+        buf = p.stdout.read(size)
+        on = [m for x, y, m in regions if x <= t < y]
+        ignore = np.logical_or.reduce(on) if on else None
+        seen.append(classify(np.frombuffer(buf, np.uint8).reshape(SH, SW, 3), mid, ignore) if len(buf) == size else "missing")
     p.stdout.close()
     p.wait()
-    return cams
+    return seen
 
 
 def rule_switcher_frames(cams, layout):
@@ -251,6 +265,9 @@ def read_mono(path, start, seconds):
     return np.frombuffer(raw, np.float32)
 
 
+SILENT_PEAK = 0.001            # -60 dBFS, as editor/sync.py
+
+
 def sync_lag(a, b, max_lag):
     """Lag (samples) of b behind a by GCC-PHAT, searched within ±max_lag, and the peak's confidence."""
     n = min(len(a), len(b))
@@ -288,6 +305,8 @@ def rule_av_sync(render, edl, layout):
                 continue
             a = read_mono(render, rec[seg["id"]]["rec_in"] / fps, n / fps)
             b = read_mono(path, (seg["in"] + off) / fps, n / fps)
+            if len(b) and np.abs(b).max() < SILENT_PEAK:        # a dead mic: only its hiss, which matches nothing
+                continue
             lag, conf = sync_lag(a, b, int(SYNC_SEARCH * SYNC_SR / fps))
             if lag is not None and conf >= SYNC_MIN_CONF:
                 lags.append(lag / SYNC_SR * fps)
@@ -315,6 +334,48 @@ def rule_recording_range(edl):
 
 
 # ---------- rules 2 and 3 ----------
+
+def speech_seconds(show_dir, edl, rid):
+    """[(start, end)] in seconds of the recording's speech runs from its analysis; [] when it was never analyzed."""
+    adir = os.path.join(show_dir, "analysis", rid)
+    paths = [os.path.join(adir, "analysis.json"), os.path.join(adir, "multicam.json")]
+    if not edl.get("recordings"):
+        paths.append(os.path.join(show_dir, "analysis", "analysis.json"))
+    path = next((p for p in paths if os.path.exists(p)), None)
+    if not path:
+        return []
+    with open(path) as f:
+        analysis = json.load(f)
+    if analysis.get("speech_runs_s"):
+        return [tuple(r) for r in analysis["speech_runs_s"]]
+    fps = fps_value(edl["fps"])
+    return [(r["start"] / fps, r["end"] / fps) for r in analysis.get("speech", [])]
+
+
+def rule_cut_in_speech(edl, show_dir):
+    """Rule 13. Neighbouring takes that carry straight on (one's out is the next one's in, same recording) are one
+    piece of sound, so the join between them isn't checked."""
+    fps, spoken, out, segs = fps_value(edl["fps"]), {}, [], edl["segments"]
+    for i, seg in enumerate(segs):
+        if seg["kind"] != "source":
+            continue
+        rid = recording_of(edl, seg)["id"]
+        if rid not in spoken:
+            spoken[rid] = speech_seconds(show_dir, edl, rid)
+        for side, other, theirs in (("in", segs[i - 1] if i else None, "out"),
+                                    ("out", segs[i + 1] if i + 1 < len(segs) else None, "in")):
+            if (other and other["kind"] == "source" and recording_of(edl, other)["id"] == rid
+                    and other[theirs] == seg[side]):
+                continue
+            t = seg[side] / fps
+            run = next(((a, b) for a, b in spoken[rid] if min(t - a, b - t) > CUT_SPEECH_TOL_S), None)
+            if run:
+                out.append(fail(13, f"{seg['id']}'s {side} point (f{seg[side]}, {t:.2f} s) is {min(t - run[0], run[1] - t):.2f} s "
+                                    f"inside speech that runs {run[0]:.2f}-{run[1]:.2f} s: move it to the silence before "
+                                    f"f{round(run[0] * fps)} or after f{round(run[1] * fps)}",
+                                segment=seg["id"], frames=[seg[side], seg[side]]))
+    return out
+
 
 def alpha_boxes(path):
     """Per frame of a cover clip: the bounding box (x0, y0, x1, y1) of its drawn pixels, or None; and whether every
@@ -608,7 +669,7 @@ def rule_audio(render, layout, edl, levels):
     dialogue = [r for r in rows if r["kind"] == "source" and r["lufs"] is not None]
     for r in rows:
         if not r["ok"]:
-            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} ±0.3",
+            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} (±0.3)",
                                  segment=r["segment"]))
         if r["kind"] == "source" and r["lufs"] is not None:
             lift = max(0.0, float(levels.get(r["segment"], {}).get("lift_db", 0.0)))
@@ -667,37 +728,42 @@ def verify(show_dir, render=None, only=None):
         failures += basics
     has_video = not any("no video" in f["detail"] or "can't read" in f["detail"] for f in basics)
     has_audio = not any("no audio" in f["detail"] for f in basics)
-    cams = render_cams(render, edl, layout, show_dir) if has_video and want & {1, 8} else {}
+    used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
+    programs = {rid: (load_analysis(show_dir, edl, rid), recording_view(edl, rid)) for rid, rec in recordings(edl).items()
+                if rec["kind"] == "program" and rid in used}
+    with ThreadPoolExecutor() as pool:                       # the four rules that decode video or sound, side by side
+        seen = pool.submit(render_cams, render, edl, layout, show_dir) if has_video and want & {1, 8} else None
+        heard = pool.submit(rule_audio, render, layout, edl, levels) if 6 in want and has_audio else None
+        synced = pool.submit(rule_av_sync, render, edl, layout) if 10 in want and has_audio else None
+        covered = [pool.submit(rule_covers, view, layout, analysis, show_dir) for analysis, view in programs.values()
+                   if want & {2, 3} and analysis.get("baked_overlays") and any(o.get("covers") for o in view.get("overlays", []))]
+    cams = seen.result() if seen else {}
     if 1 in want:
         failures += rule_switcher_frames(cams, layout)
     if 5 in want:
         failures += rule_intro_outro(edl)
-    used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
-    for rid, rec in recordings(edl).items():
-        if rec["kind"] != "program" or rid not in used:
-            continue
-        analysis, view = load_analysis(show_dir, edl, rid), recording_view(edl, rid)
-        baked = analysis.get("baked_overlays") and any(o.get("covers") for o in view.get("overlays", []))
-        if want & {2, 3} and baked:
-            failures += [f for f in rule_covers(view, layout, analysis, show_dir) if f["ruleNumber"] in want]
+    failures += [f for c in covered for f in c.result() if f["ruleNumber"] in want]
+    for analysis, view in programs.values():
         if 4 in want:
             failures += rule_uncovered(view, analysis, rendered_recomposited(layout, recomposited_takes(show_dir, edl)))
         if 5 in want:
             failures += rule_switcher_regions(view, analysis)
-    if 6 in want and has_audio:
-        audio_fails, rows = rule_audio(render, layout, edl, levels)
+    if heard:
+        audio_fails, rows = heard.result()
         failures += audio_fails
     if 8 in want:
         failures += rule_side_set(cams, edl, layout)
     if 9 in want:
         failures += rule_shot_length(edl)
-    if 10 in want and has_audio:
-        sync_fails, notes = rule_av_sync(render, edl, layout)
+    if synced:
+        sync_fails, notes = synced.result()
         failures += sync_fails
     if 11 in want:
         failures += rule_recording_range(edl)
     if 12 in want:
         failures += rule_set(show_dir, edl)
+    if 13 in want:
+        failures += rule_cut_in_speech(edl, show_dir)
     failures.sort(key=lambda f: f["ruleNumber"])
     return {"pass": not failures, "render": render, "failures": failures, "loudness": rows, "notes": notes}
 
@@ -713,7 +779,8 @@ def main(argv):
         only = {int(n) for n in argv[argv.index("--only") + 1].split(",")}
     try:
         result = verify(show_dir, render, only)
-    except (FileNotFoundError, KeyError, RuntimeError, json.JSONDecodeError) as e:
+    except (FileNotFoundError, KeyError, RuntimeError, json.JSONDecodeError,
+            subprocess.CalledProcessError, cv2.error) as e:
         print(f"verify_render: can't run: {e}", file=sys.stderr)
         return 2
     os.makedirs(os.path.join(show_dir, "check"), exist_ok=True)

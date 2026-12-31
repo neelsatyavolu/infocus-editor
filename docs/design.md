@@ -5,7 +5,7 @@
 A producer picks the filmed show in the Portal and clicks **Start automatic editing**. Then:
 1. This program, running on the studio Mac, claims the job.
 2. It downloads the switcher recording and the queued packages.
-3. It runs an AI agent session (Claude, Codex or Grok) that follows the `infocus-show` skill (`.claude/skills/infocus-show/`). The skill's scripts do the editing work, and ffmpeg assembles and encodes the final show.
+3. It analyzes the recordings (`prep.py`), then runs an AI agent session (Claude, Codex or Grok) that follows the `infocus-show` skill (`.claude/skills/infocus-show/`). The skill's scripts do the editing work, and ffmpeg assembles and encodes the final show.
 4. It checks the render with code.
 5. It uploads the finished show to the NAS.
 
@@ -32,6 +32,7 @@ Portal (Cloudflare Worker)           Studio Mac (this program, launchd)         
   - The Mac holds one secret for the Portal and one for Anthropic.
   - Drive exposes the switcher's `Shows/` folder to the service API read-only.
 - **The agent never asks.** `house-rules.md` holds every decision producers have made. The skill applies it and records each decision in `result.json`, flagging anything no rule covers. Flagged edits stop at review.
+- **The agent judges, the scripts do.** The agent picks the takes, cameras, names and card wording and writes `edl.json`. `prep.py` before it and `produce.py` after it do everything else, the same way every time, and `produce.py` repeats only what a change touched.
 - **Code, not the agent, decides "done".** `verify_render.py` checks the render. The runner sends the agent back with the failures up to twice. After that the edit still lands for review, with the failures listed.
 - **Open source, private data.** This repo holds no names, recordings, rosters, NAS paths or secrets. Show data comes from the Portal per job. The house rules, test fixtures, job folders and settings live in `~/InFocusEditor/` (the data dir). Secrets live in the macOS Keychain.
 - **Names come from the Portal** (`brief.anchors`), so there is no roster file to keep current on the Mac.

@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -287,16 +288,107 @@ def audio(path, adir):
     return wav, live
 
 
+QUIETER_DB = 10                 # speech dips about this far under its loud parts
+STEADY_DB, FAINT_DB = 5, -40    # sound that varies less than this and is fainter than that is a room, not speech
+
+
 def speech_runs(wav):
     x, sr = sf.read(wav)
     hop = sr // 20
     e = np.array([np.sqrt(np.mean(x[i:i + hop] ** 2)) for i in range(0, len(x) - hop, hop)])
     db = 20 * np.log10(e + 1e-9)
-    thr = np.percentile(db, 10) + 14
+    room = db[db > -90]                                      # muted stretches are digital silence, not the room's noise
+    room = room if len(room) else db
+    thr = np.percentile(room, 10) + 14
+    loud = np.percentile(room, 90)
+    talking = loud > FAINT_DB or loud - np.percentile(room, 10) > STEADY_DB
+    if len(room) < len(db) and talking:                      # muted between the lines: what's left may be all speech
+        thr = min(thr, loud - QUIETER_DB)
     runs = []
     for a, b in windows(db > thr, min_len=3, max_gap=6):
         runs.append((round(a / 20, 2), round((b + 1) / 20, 2)))
     return runs
+
+
+SHORTEST_S = 0.05               # a line of the transcript never gets less time than this
+SEAM_APART_S = 1.5              # two chunks time the same word at most this far apart
+
+
+def timed_words(lines):
+    """(line, word, plain text, start) for each word, its time spread evenly over its line."""
+    out = []
+    for i, (t0, t1, text) in enumerate(lines):
+        ws = text.split()
+        out += [(i, j, re.sub(r"[^a-z0-9]", "", w.lower()), t0 + (t1 - t0) * j / len(ws)) for j, w in enumerate(ws)]
+    return out
+
+
+def shared_words(a, b):
+    """The longest run of words both chunks heard at about the same time, as (index in a, index in b, length)."""
+    best, key = None, (0, 0.0)
+    for i in range(len(a)):
+        for j in range(len(b)):
+            n = 0
+            while i + n < len(a) and j + n < len(b) and a[i + n][2] and a[i + n][2] == b[j + n][2]:
+                n += 1
+            apart = abs(a[i][3] - b[j][3])
+            alone = n == 1 and len(a[i][2]) < 4                   # a lone "to" or "the" proves nothing
+            if n and not alone and apart <= SEAM_APART_S and (n, -apart) > key:
+                best, key = (i, j, n), (n, -apart)
+    return best
+
+
+def join_chunks(before, after, start, overlap):
+    """Two chunks' lines as one transcript. Both heard the `overlap` seconds from `start`, but split it into different
+    lines, and the words at a chunk's very edge can be cut off: so go from one to the other after the longest run of
+    words they share. Without one, each chunk keeps the lines that start on its side of the middle,
+    and the later one also keeps a line that goes on after the earlier chunk ended."""
+    tail = [w for w in timed_words(before) if before[w[0]][1] > start]
+    head = [w for w in timed_words(after) if after[w[0]][0] < start + overlap]
+    run = shared_words(tail, head)
+    if not run:
+        mid = start + overlap / 2
+        kept = [ln for ln in before if ln[0] < mid]
+        return kept + [ln for ln in after if (ln[0] >= mid or ln[1] > start + overlap) and not any(same_line(ln, k) for k in kept)]
+    i, j, n = run
+    (la, wa, _, _), (lb, wb, _, _) = tail[i + n - 1], head[j + n - 1]
+    (a0, a1, a_text), (b0, b1, b_text) = before[la], after[lb]
+    a_words, b_words = a_text.split(), b_text.split()
+    kept, rest = a_words[:wa + 1], b_words[wb + 1:]
+    a_end = a0 + (a1 - a0) * len(kept) / len(a_words)
+    b_start = max(a_end, b0 + (b1 - b0) * (wb + 1) / len(b_words))
+    joined, later = before[:la], after[lb + 1:]
+    if rest and b_start < b1:
+        joined += [(a0, round(a_end, 2), " ".join(kept)), (round(b_start, 2), b1, " ".join(rest))]
+    else:
+        joined.append((a0, round(a_end, 2), " ".join(kept + rest)))
+    if not rest and wa == len(a_words) - 1:                  # lines only the earlier chunk heard, before the next one
+        heard = {w for _, _, w, _ in head}
+        joined += [ln for ln in before[la + 1:] if (not later or ln[1] <= later[0][0])
+                   and not all(w in heard for _, _, w, _ in timed_words([ln]))]
+    if later and later[0][0] < joined[-1][1]:                # the chunks time a word differently: keep the lines in order
+        p0, _, p_text = joined[-1]
+        n0, n1, n_text = later[0]
+        n0 = max(n0, round(p0 + SHORTEST_S, 2))
+        joined[-1], later = (p0, n0, p_text), [(n0, max(n1, round(n0 + SHORTEST_S, 2)), n_text), *later[1:]]
+    return joined + later
+
+
+def same_line(a, b):
+    """Two lines with the same words at the same time: one line both chunks heard."""
+    plain = [[w for _, _, w, _ in timed_words([ln])] for ln in (a, b)]
+    return plain[0] == plain[1] and a[0] < b[1] and b[0] < a[1]
+
+
+def srt_lines(path, offset=0.0):
+    """[(start, end, text)] in seconds from a whisper .srt; [] when it wrote none."""
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        found = re.findall(r"(\d\d:\d\d:\d\d,\d+) --> (\d\d:\d\d:\d\d,\d+)\n(.*)", f.read())
+    def seconds(x):
+        return round(offset + sum(float(v) * m for v, m in zip(x.replace(",", ".").split(":"), (3600, 60, 1))), 2)
+    return [(seconds(a), seconds(b), w.strip()) for a, b, w in found if w.strip()]
 
 
 def transcribe(wav, adir, total_s, chunk=120, overlap=4):
@@ -308,21 +400,14 @@ def transcribe(wav, adir, total_s, chunk=120, overlap=4):
         stem = os.path.join(adir, "chunk")
         subprocess.run(["whisper-cli", "-m", WHISPER_MODEL, "-f", part, "-l", "en", "-ml", "60", "-sow", "-osrt",
                         "-of", stem, "-np"], capture_output=True)
-        txt = open(stem + ".srt").read() if os.path.exists(stem + ".srt") else ""
-        for a, b, w in re.findall(r"(\d\d:\d\d:\d\d,\d+) --> (\d\d:\d\d:\d\d,\d+)\n(.*)", txt):
-            s0, s1 = (t + sum(float(v) * m for v, m in zip(x.replace(",", ".").split(":"), (3600, 60, 1))) for x in (a, b))
-            if t > 0 and s0 < t + overlap / 2:
-                continue                        # already covered by the previous chunk
-            if t + chunk + overlap < total_s and s0 >= t + chunk + overlap / 2:
-                continue
-            w = w.strip()
-            if w and not (segs and segs[-1][2] == w and segs[-2:-1] and segs[-2][2] == w):   # drop looping hallucinations
-                segs.append((round(s0, 2), round(s1, 2), w))
+        lines = srt_lines(stem + ".srt", t)
+        segs = join_chunks(segs, lines, t, overlap) if t else lines
         t += chunk
     for f in ("chunk.wav", "chunk.srt"):
         if os.path.exists(os.path.join(adir, f)):
             os.remove(os.path.join(adir, f))
-    return segs
+    return [ln for i, ln in enumerate(segs)                       # drop looping hallucinations
+            if not (i > 1 and segs[i - 1][2] == ln[2] == segs[i - 2][2])]
 
 
 def save_sheets(sheet_frames, fps, sdir, cols=6, rows=5):
@@ -337,6 +422,17 @@ def save_sheets(sheet_frames, fps, sdir, cols=6, rows=5):
             d.text((2, 1), label, fill="yellow")
             sheet.paste(im, ((i % cols) * 320, (i // cols) * 180))
         sheet.save(os.path.join(sdir, f"sheet_{p // per:02d}.jpg"), quality=85)
+
+
+def listen(path, adir, dur, fps):
+    """(audio channels with signal, speech runs, transcript) of a recording's sound."""
+    wav, live = audio(path, adir)
+    runs = speech_runs(wav)
+    segs = transcribe(wav, adir, dur)
+    with open(os.path.join(adir, "transcript.txt"), "w") as f:
+        for a, b, w in segs:
+            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
+    return live, runs, segs
 
 
 def main():
@@ -361,7 +457,9 @@ def main():
     n = int(v.get("nb_frames") or round(dur * fps))
     print(f"{path}: {v['width']}x{v['height']} @ {fps:.3f}, {dur:.1f} s, {n} frames", flush=True)
 
-    print("scanning picture…", flush=True)
+    print("picture, audio + transcript…", flush=True)
+    pool = ThreadPoolExecutor(1)                             # whisper runs on the GPU while the CPU reads the picture
+    heard = pool.submit(listen, path, adir, dur, fps)
     st, sheet_frames = scan_video(path, fps, n)
     shots = shots_from(st, fps)
     ovs = overlay_windows(st, fps)
@@ -375,14 +473,8 @@ def main():
             s["still"] = os.path.join(adir, "cards", f"FS_f{s['start']}.png")
             grab(path, (s["start"] + s["end"]) // 2, fps, s["still"])
 
-    print("audio + transcript…", flush=True)
-    wav, live = audio(path, adir)
-    runs = speech_runs(wav)
-    segs = transcribe(wav, adir, dur)
-    with open(os.path.join(adir, "transcript.txt"), "w") as f:
-        for a, b, w in segs:
-            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
-
+    live, runs, segs = heard.result()
+    pool.shutdown()
     for s in shots:
         s["said"] = " ".join(w for a, b, w in segs if a < s["t1"] and b > s["t0"])
         s["restart_cue"] = bool(RESTART_CUES.search(s["said"]))
