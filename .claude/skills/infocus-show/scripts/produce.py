@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edl_check  # noqa: E402
+import relisten  # noqa: E402
 from common import (SCRIPTS, card_file, card_segments, expand, foreground_file, load_edl, overlay_file,  # noqa: E402
                     package_dir, recomposite_file, recomposite_on, recomposited_takes, segment_audio, segment_source,
                     slate_file, stale_takes, take_signature, theme_name)
@@ -157,9 +158,13 @@ def foregrounds(steps, edl, segs):
 
 def recomposite(steps, edl):
     # A take on the set has its card burned in, and is cut from its camera's file at that file's offset.
-    want = {s["id"]: signature("set", take_signature(steps.show, edl, s), segment_source(edl, s),
-                               version(segment_source(edl, s)[0]), edl["fps"], steps.made.get(f"graphic {s['id']}"))
-            for s in edl["segments"] if s["kind"] == "source"}
+    # An old graphic is cut out of a take to the shape of the one that covers it.
+    def made_from(s):
+        sig = take_signature(steps.show, edl, s)
+        return signature("set", sig, segment_source(edl, s), version(segment_source(edl, s)[0]), edl["fps"],
+                         *(steps.made.get(f"graphic {i}") for i in (s["id"], *(c["id"] for c in sig["covers"]))),
+                         *(version(expand(c["file"], edl)) for c in sig["covers"] if c["file"]))
+    want = {s["id"]: made_from(s) for s in edl["segments"] if s["kind"] == "source"}
     stale = {i for i, _ in stale_takes(steps.show, edl)}
     plan, redone = read(steps.show / "Recomposite" / "plan.json"), recomposited_takes(steps.show, edl)
     todo = [s["id"] for s in edl["segments"] if s["id"] in want and not (
@@ -333,7 +338,9 @@ def produce_show(job, brief, run, anyway):
         print(e)
         not_made(show, str(e).splitlines()[0])
         return 2
-    report = {"pass": bool(verdict["pass"]), "failures": verdict["failures"], "loudness": verdict["loudness"],
+    # A flub let through with --anyway is no better for having been rendered.
+    flubs = [{"rule": "heard", "ruleNumber": 14, "detail": p} for p in (relisten.check(edl, str(show)) if anyway else [])]
+    report = {"pass": bool(verdict["pass"]) and not flubs, "failures": verdict["failures"] + flubs, "loudness": verdict["loudness"],
               "decisions": script_decisions(show, edl), "view": to_view(show, edl), "seconds": steps.seconds}
     save(show / "check" / "produce.json", report)
     summarize(report, brief["output"], time.monotonic() - started)
@@ -367,6 +374,10 @@ def finish(job, poster, reply, run=run_script, seconds=None):
         print("There is no finished render to report. Run produce.py <job_dir>; if it can't make one, write result.json "
               "yourself with abort set to the reason.")
         return 2
+    chosen = read(show / "decisions.json")
+    if not isinstance(chosen, list) and (show / "decisions.json").exists():
+        print(f"{show / 'decisions.json'} isn't a JSON list, so what it flags would be lost: fix it, then finish again.")
+        return 2
     if seconds is None:
         picks = read(show / "check" / "poster" / "candidates.json") or []
         if not 1 <= (poster or 1) <= len(picks):
@@ -378,7 +389,7 @@ def finish(job, poster, reply, run=run_script, seconds=None):
     except StepFailed as e:
         print(e)
         return 2
-    decisions = clean_decisions((read(show / "decisions.json") or []) + report["decisions"])
+    decisions = clean_decisions((chosen or []) + report["decisions"])
     result = {"output": brief["output"], "poster": brief["poster"], "decisions": decisions,
               "checks": {"coversClean": report["pass"], "loudness": report["loudness"], "failures": report["failures"]},
               "needsReview": not report["pass"] or any(d["flagged"] for d in decisions), "reply": reply, "abort": None}

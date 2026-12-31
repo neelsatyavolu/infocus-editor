@@ -312,10 +312,10 @@ class Set(Fake):
 
     def __call__(self, cmd, log):
         code = super().__call__(cmd, log)
-        if self.calls[-1][0] == "recomposite":
+        if any(c.endswith("recomposite.py") for c in cmd):       # (the sound is made at the same time: not calls[-1])
             from common import take_signature
             edl = json.loads((self.show / "edl.json").read_text())
-            only = self.calls[-1][1]
+            only = cmd[cmd.index("--only") + 1] if "--only" in cmd else None
             path = self.show / "Recomposite/plan.json"
             old = json.loads(path.read_text())["takes"] if only and path.exists() else []
             ids = only.split(",") if only else None
@@ -402,3 +402,36 @@ def test_producers_are_told_about_a_dead_microphone_channel(job):
     levels.write_text(json.dumps({"segments": [{"id": "open", "wiring": "channel 2 is dead"}]}))
     said = [str(d) for d in produce.script_decisions(job / "show", json.loads((job / "show/edl.json").read_text()))]
     assert any("channel 2 is dead" in s and "open" in s for s in said)
+
+
+def test_a_flub_let_through_still_fails_the_edit(job, monkeypatch):
+    monkeypatch.setattr(produce.relisten, "check", lambda *a: ["take 'open' may have a mistake left in it"])
+    assert produce.produce(job, run=Fake(job)) == 1
+    assert not (job / "out/v1.mp4").exists()
+    assert produce.produce(job, run=Fake(job), anyway=True) == 1
+    report = json.loads((job / "show/check/produce.json").read_text())
+    assert not report["pass"] and "mistake left in it" in report["failures"][-1]["detail"]
+
+
+def test_a_broken_decisions_file_stops_the_finish(job, capsys):
+    """Read as empty, it would lose what the editor flagged and the edit would skip review."""
+    produce.produce(job, run=Fake(job))
+    (job / "show/decisions.json").write_text('[{"kind": "name", "detail": "not sure", "flagged": true}')
+    assert produce.finish(job, None, None, run=Fake(job), seconds=3) == 2
+    assert "decisions.json" in capsys.readouterr().out
+    assert not (job / "result.json").exists()
+
+
+def test_a_set_take_is_made_again_when_a_graphic_over_it_is(job):
+    def cover(e):
+        e.update(recomposite=True)
+        e["overlays"][0].update(covers=[160, 400])
+    edit(job, cover)
+    assert recomposited(job) == [None]
+    produce.produce(job, run=Set(job))
+    assert recomposited(job) == []
+    source = Path(json.loads((job / "show/edl.json").read_text())["package"]) / "_Working Files/Graphics Source"
+    source.mkdir(parents=True)
+    (source / ".graphics-version").write_text("abc123")
+    again, = recomposited(job)
+    assert again is None or "open" in again.split(",")

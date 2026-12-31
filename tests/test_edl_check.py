@@ -52,3 +52,12 @@ def test_a_cut_list_with_something_missing_is_named_not_a_crash(tmp_path):
                        ({"segments": [], "overlays": [{"id": "dual"}]}, "at")]:
         (tmp_path / "edl.json").write_text(json.dumps({"fps": "60000/1001", "recordings": [rec], **edl}))
         assert any(said_ in p["detail"] for p in edl_check.check(str(tmp_path))), edl
+
+
+def test_a_switchers_take_needs_no_camera_unless_its_put_on_a_set(tmp_path):
+    import json
+    (tmp_path / "f.mov").touch()
+    rec = {"id": "r1", "kind": "program", "frames": 900, "files": [{"path": str(tmp_path / "f.mov"), "role": "program", "offsetFrames": 0}]}
+    edl = {"fps": "60000/1001", "recordings": [rec], "segments": [{"id": "open", "kind": "source", "in": 100, "out": 600}]}
+    assert edl_check.structure(edl) == []
+    assert "cam" in edl_check.structure({**edl, "recomposite": True})[0]["detail"]

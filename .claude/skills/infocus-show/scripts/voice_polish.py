@@ -27,7 +27,8 @@ THUMP = (20, 75)               # a hand or a mic on the desk: under the lowest v
 THUMP_FRAMES = 9               # its level is read over 45 ms: a couple of its slow waves
 THUMP_OVER_DB = 9.0            # ...is what's this far over the voice's usual lows
 THUMP_MAX_DB = 24.0
-DEAD_DB = 20.0                 # one channel this far under the other has no voice in it
+DEAD_DB = 20.0                 # one channel whose loudest moments are this far under the other's has no voice in it
+LOUDEST = 99                   # ...the loudest hundredth of the take: a mic used for one sentence isn't dead
 FRAME = 240                    # 5 ms
 
 
@@ -40,7 +41,8 @@ def live(x):
     cancel out on a phone or a classroom speaker) is turned round. Returns (sound, what was wrong or "")."""
     if not len(x):
         return x, ""
-    power = _db((x.astype(np.float64) ** 2).mean(axis=0))
+    n = max(1, len(x) // (SR // 20))                             # 50 ms at a time
+    power = _db(np.percentile([(part.astype(np.float64) ** 2).mean(axis=0) for part in np.array_split(x, n)], LOUDEST, axis=0))
     if abs(power[0] - power[1]) > DEAD_DB:
         good = int(np.argmax(power))
         return np.repeat(x[:, good:good + 1], 2, axis=1), f"channel {2 - good} is dead"

@@ -389,7 +389,8 @@ class Detector:
         group = [files[i] for i in members]
         program_files = sorted((f for f in group if f.role == "program"), key=lambda f: f.env is None)  # heard ones first
         for extra in program_files[1:]:  # the same recording exported twice: keep the first
-            self._skip(extra.cand, f"another export of the same recording as {program_files[0].cand.name}", False)
+            self._skip(extra.cand, f"another export of the same recording as {program_files[0].cand.name}"
+                                   + (", going by its length: it has no sound" if extra.env is None else ""), extra.env is None)
             group.remove(extra)
         start = max(0.0, *(-f.offset_s for f in group))
         end = min(f.info.duration - f.offset_s for f in group)

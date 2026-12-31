@@ -23,14 +23,14 @@ WORKERS = 3
 
 
 def listen(wav, start, end):
-    """[(start, end, text)] of one take, in seconds from its start."""
+    """[(start, end, text)] of one take, in seconds from its start; None when whisper failed."""
     with tempfile.TemporaryDirectory() as tmp:
         part, stem = os.path.join(tmp, "take.wav"), os.path.join(tmp, "take")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", wav, part],
                        check=True)
-        subprocess.run(["whisper-cli", "-m", WHISPER_MODEL, "-f", part, "-l", "en", "-ml", "60", "-sow", "-osrt",
-                        "-of", stem, "-np", "--prompt", PROMPT], capture_output=True)
-        return srt_lines(stem + ".srt")
+        done = subprocess.run(["whisper-cli", "-m", WHISPER_MODEL, "-f", part, "-l", "en", "-ml", "60", "-sow", "-osrt",
+                               "-of", stem, "-np", "--prompt", PROMPT], capture_output=True)
+        return None if done.returncode or not os.path.exists(stem + ".srt") else srt_lines(stem + ".srt")
 
 
 def flub(lines):
@@ -72,13 +72,17 @@ def check(edl, show_dir):
             takes[seg["id"]] = (seg, f"{rid}:{seg['in']}-{seg['out']}", wav)
     new = {key: (wav, seg["in"] / fps, seg["out"] / fps) for seg, key, wav in takes.values() if key not in heard}
     with ThreadPoolExecutor(WORKERS) as pool:
-        heard = {**heard, **dict(zip(new, pool.map(lambda take: listen(*take), new.values())))}
+        found = dict(zip(new, pool.map(lambda take: listen(*take), new.values())))
+    heard = {**heard, **{key: lines for key, lines in found.items() if lines is not None}}
     if new:
         os.makedirs(os.path.dirname(memo), exist_ok=True)
         with open(memo, "w") as f:
             json.dump(heard, f)
     out = []
     for seg, key, _ in takes.values():
+        if key not in heard:
+            print(f"couldn't listen to take '{seg['id']}' again (whisper failed); check it by ear", flush=True)
+            continue
         why = flub(heard[key])
         if why:
             text = " ".join(line[2] for line in heard[key])

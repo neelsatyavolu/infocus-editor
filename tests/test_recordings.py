@@ -461,6 +461,7 @@ def test_of_two_program_exports_the_one_with_sound_is_kept(tmp_path):
     found = files.detector(tmp_path / "show").detect([silent, heard])
     rec, = found.data["recordings"]
     assert [Path(f["path"]).name for f in rec["files"]] == [heard.local.name]
+    assert any(d["kind"] == "skip" and "silent.mov" in d["detail"] and d["flagged"] for d in found.decisions)     # only its length says so
 
 
 def test_a_silent_file_of_another_length_stays_apart(tmp_path):

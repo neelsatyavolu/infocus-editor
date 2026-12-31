@@ -67,3 +67,19 @@ def test_a_recording_with_no_sound_file_is_skipped(show):
     folder, edl, _ = show
     (folder / "analysis/r1/audio16k.wav").unlink()
     assert relisten.check(edl, str(folder)) == []
+
+
+def test_a_take_whisper_failed_on_is_heard_again_next_time(show, monkeypatch, capsys):
+    folder, edl, _ = show
+    monkeypatch.setattr(relisten, "listen", lambda *a: None)
+    assert relisten.check(edl, str(folder)) == []
+    assert "close" in capsys.readouterr().out
+    monkeypatch.setattr(relisten, "listen", lambda *a: [(0, 1, "Scroll down.")])
+    assert len(relisten.check(edl, str(folder))) == 1
+
+
+def test_whisper_failing_isnt_the_same_as_silence(tmp_path, monkeypatch):
+    class Done:
+        returncode = 1
+    monkeypatch.setattr(relisten.subprocess, "run", lambda *a, **k: Done())
+    assert relisten.listen("x.wav", 0, 1) is None

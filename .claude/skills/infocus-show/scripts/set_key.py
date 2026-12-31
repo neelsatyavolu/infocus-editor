@@ -66,7 +66,7 @@ def _parted(frame, a, vis, behind):
     left = np.clip((held - base) / (1 - base), 0, 1)
     left = np.clip((left - CLEAN[0]) / (CLEAN[1] - CLEAN[0]), 0, 1)
     near = cv2.GaussianBlur(cv2.dilate((vis > 0.25).astype(np.uint8), _box(17)).astype(np.float32), (15, 15), 0)
-    share = _colour(f, left, b, own, None)
+    share = _colour(f, left, b, own, None)      # takes green out too: the switcher keyed these off a real green screen
     # Well inside the anchor nothing is really see-through: the switcher keyed that hair away. It gets its own colour
     # back in full, unless there's hardly any of it left to go by.
     inside = cv2.GaussianBlur(cv2.erode((vis > 0.5).astype(np.uint8), _box(INSIDE_PX)).astype(np.float32), (0, 0), 4)

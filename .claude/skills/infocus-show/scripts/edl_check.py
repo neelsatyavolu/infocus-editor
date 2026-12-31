@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import relisten  # noqa: E402
-from common import SCREENS, expand, load_edl, recording_of, recordings, segment_source  # noqa: E402
+from common import SCREENS, expand, load_edl, recomposite_on, recording_of, recordings, segment_source  # noqa: E402
 from verify_render import (load_analysis, recording_view, rule_cut_in_speech, rule_intro_outro,  # noqa: E402
                            rule_recording_range, rule_shot_length, rule_switcher_regions, source_segments)
 
@@ -23,7 +23,7 @@ def problem(detail, rule="edl"):
     return {"rule": rule, "detail": detail}
 
 
-NEEDS = {"source": {"cam": str, "in": int, "out": int}, "file": {"path": str}, "placeholder": {}}
+NEEDS = {"source": {"in": int, "out": int}, "file": {"path": str}, "placeholder": {}}
 
 
 def lacking(item, needs):
@@ -67,6 +67,8 @@ def take(edl, seg):
         return [problem(f"{seg['id']}: no recording file at {path}")]
     if not 0 <= seg["in"] < seg["out"]:
         return [problem(f"{seg['id']}: out ({seg['out']}) must be after in ({seg['in']})")]
+    if recomposite_on(edl) and not seg.get("cam"):
+        return [problem(f"{seg['id']} needs `cam`: it's put on that camera's set")]
     if seg.get("card") and seg.get("cam") not in SCREENS:
         return [problem(f"{seg['id']} has a card but is on camera {seg.get('cam')}, which has no TV: use an L or R take, or no card")]
     if seg.get("cam") in SCREENS and not (seg.get("card") or {}).get("title"):

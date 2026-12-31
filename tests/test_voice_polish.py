@@ -103,6 +103,14 @@ def test_a_dead_channel_is_filled_from_the_other():
     assert np.array_equal(y[:, 0], y[:, 1]) and np.array_equal(y[:, 0], x[:, 0])
 
 
+def test_a_mic_used_only_for_a_moment_isnt_dead():
+    x = shaped(20)
+    x[:, 1] = 0
+    x[SR * 5:SR * 6, 1] = 0.3 * shaped(1, seed=3)[:, 0]     # and set low
+    y, wrong = voice_polish.live(x)
+    assert y is x and wrong == ""
+
+
 def test_a_channel_wired_backwards_is_turned_round():
     x = shaped(2) * np.float32([1, -0.9])
     y, wrong = voice_polish.live(x)
