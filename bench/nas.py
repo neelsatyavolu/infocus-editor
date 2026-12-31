@@ -7,6 +7,7 @@ SSHPASS must hold the NAS password (see CLAUDE.md); it is never printed.
 """
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 import time
@@ -42,9 +43,12 @@ def _candidates(drive_path: str) -> tuple[str, str]:
     return f"{NAS_ROOT}/{drive_path}", f"{RECYCLE}/{drive_path}"
 
 
+def _stat(nas_paths: list[str]) -> str:
+    return f"stat -c '%s\t%n' {' '.join(shlex.quote(p) for p in nas_paths)} 2>/dev/null; true"
+
+
 def stat_command(drive_paths: list[str]) -> str:
-    words = " ".join(shlex.quote(c) for p in drive_paths for c in _candidates(p))
-    return f"stat -c '%s\t%n' {words} 2>/dev/null; true"
+    return _stat([c for p in drive_paths for c in _candidates(p)])
 
 
 def _checked(proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
@@ -54,22 +58,58 @@ def _checked(proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
     return proc
 
 
-def locate(drive_paths: list[str], run: Run = subprocess.run) -> dict[str, Remote]:
-    """Where each Drive path is on the NAS now (live first, else the recycle bin) and its size."""
-    if not drive_paths:
-        return {}
-    proc = _checked(run(ssh_args(stat_command(drive_paths)), capture_output=True, check=False))
+def _sizes(command: str, run: Run) -> dict[str, int]:
+    proc = _checked(run(ssh_args(command), capture_output=True, check=False))
     seen: dict[str, int] = {}
     for line in proc.stdout.decode().splitlines():
         size, _, name = line.partition("\t")
         if size.isdigit():
             seen[name] = int(size)
+    return seen
+
+
+def renamed_match(drive_path: str, found: list[str]) -> str | None:
+    """The recycled copy of drive_path whose folders the bin may have renamed `<name>.#<n>`; same file name."""
+    want = f"{RECYCLE}/{drive_path}".split("/")
+    for path in found:
+        got = path.split("/")
+        if len(got) == len(want) and got[-1] == want[-1] and all(
+                g == w or re.fullmatch(re.escape(w) + r"\.#\d+", g) for g, w in zip(got[:-1], want[:-1])):
+            return path
+    return None
+
+
+def _renamed(drive_paths: list[str], run: Run) -> dict[str, str]:
+    """For each path, the recycled copy under renamed folders, found with one `find` per path."""
+    out: dict[str, str] = {}
+    for p in drive_paths:
+        top, _, rest = p.partition("/")
+        if not rest:
+            continue
+        cmd = f"find {shlex.quote(f'{RECYCLE}/{top}')} -name {shlex.quote(p.rsplit('/', 1)[-1])} 2>/dev/null; true"
+        proc = _checked(run(ssh_args(cmd), capture_output=True, check=False))
+        hit = renamed_match(p, proc.stdout.decode().splitlines())
+        if hit:
+            out[p] = hit
+    return out
+
+
+def locate(drive_paths: list[str], run: Run = subprocess.run) -> dict[str, Remote]:
+    """Where each Drive path is on the NAS now (live first, else the recycle bin, else under folders the bin
+    renamed) and its size."""
+    if not drive_paths:
+        return {}
+    seen = _sizes(stat_command(drive_paths), run)
     found = {}
     for p in drive_paths:
         for c in _candidates(p):
             if c in seen:
                 found[p] = Remote(c, seen[c])
                 break
+    renamed = _renamed([p for p in drive_paths if p not in found], run)
+    if renamed:
+        sizes = _sizes(_stat(list(renamed.values())), run)
+        found.update({p: Remote(r, sizes[r]) for p, r in renamed.items() if r in sizes})
     return found
 
 

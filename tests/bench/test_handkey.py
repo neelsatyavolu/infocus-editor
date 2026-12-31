@@ -33,7 +33,6 @@ def test_source_segments_in_frames():
     takes = [x for x in key["segments"] if x["kind"] == "source"]
     assert [(t["in"], t["out"]) for t in takes] == [(1158, 6057), (6836, 8155)]
     assert {t["cam"] for t in takes} == {"M"}
-    assert (key["intro_end"], key["outro_start"]) == (1158, 8155)
     assert [t["aired_s"] for t in takes] == [pytest.approx(13.797), pytest.approx(108.0)]
 
 
@@ -66,3 +65,16 @@ def test_three_second_match_is_not_a_take():
     spans = SPANS[:2] + [s(95.529, 98.6, "main", 111.3)] + SPANS[2:]
     takes = [x for x in handkey.hand_key(spans, FPS, "M")["segments"] if x["kind"] == "source"]
     assert len(takes) == 2
+
+
+def test_old_intro_and_outro_bounds_come_from_the_matched_bookends():
+    key = handkey.hand_key(SPANS, FPS, "M")
+    # the intro played from the recording at 4.770 s for 13.797 s; the outro from 137.5 s
+    assert key["intro_end"] == round((4.770 + 13.797) * FPS)
+    assert key["outro_start"] == round(137.5 * FPS)
+
+
+def test_bookends_that_match_nothing_fall_back_to_the_takes():
+    spans = [s(0.0, 13.797, "unknown", 0.0, 0.0), *SPANS[1:-1], s(130.0, 135.0, "unknown", 0.0, 0.0)]
+    key = handkey.hand_key(spans, FPS, "M")
+    assert (key["intro_end"], key["outro_start"]) == (1158, 8155)

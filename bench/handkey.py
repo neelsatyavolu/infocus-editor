@@ -42,6 +42,14 @@ def _bookend(span: Span, role: str) -> dict[str, Any]:
     return out
 
 
+def _old_bound(span: Span, fps: Fraction, end: bool, fallback: int) -> int:
+    """Where the recording's own intro ends (or outro starts), when the aired bookend matched its playback in the
+    recording; else the first take's in (or the last take's out)."""
+    if span.source != "main":
+        return fallback
+    return _frames(span.source_start_s + (span.aired_end_s - span.aired_start_s if end else 0.0), fps)
+
+
 def _drop_short_takes(spans: list[Span]) -> list[Span]:
     """Recording matches under MIN_TAKE_S become unknown, joined with unknown neighbours."""
     out: list[Span] = []
@@ -63,6 +71,7 @@ def hand_key(spans: list[Span], fps: Fraction, cam: str) -> dict[str, Any]:
     takes = [m for m in middle if m["kind"] == "source"]
     return {"fps": f"{fps.numerator}/{fps.denominator}",
             "segments": [_bookend(spans[0], "intro"), *middle, _bookend(spans[-1], "outro")],
-            "intro_end": takes[0]["in"], "outro_start": takes[-1]["out"], "origin": "hand edit",
+            "intro_end": _old_bound(spans[0], fps, end=True, fallback=takes[0]["in"]),
+            "outro_start": _old_bound(spans[-1], fps, end=False, fallback=takes[-1]["out"]), "origin": "hand edit",
             "cut_tolerance_frames": HAND_TOLERANCE_FRAMES,
             "min_confidence": min(t["confidence"] for t in takes)}
