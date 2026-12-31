@@ -19,9 +19,12 @@ from common import H, SCREENS, W, card_segments, ensure_matter, foreground_file,
 from tv_key import blueness, despill, on_key  # noqa: E402
 
 
-def alpha_for(frame, matte, rect):
+PAD_PX = 16                    # more than alpha_for's filters reach
+
+
+def alpha_for(frame, matte, rect, keyed=None):
     m = matte.astype(np.float32) / 255
-    if on_key(frame, rect, matte):                                          # TV left on the blue key: inside the
+    if on_key(frame, rect, matte) if keyed is None else keyed:              # TV left on the blue key: inside the
         edge = np.clip(m / 0.1, 0, 1) * (1 - blueness(frame))              # matte, the color says how much is anchor
     else:
         bright = np.clip((frame.max(2).astype(np.float32) - 30) / 22, 0, 1)   # screen ink is ~15; skin/clothes are well above
@@ -35,28 +38,53 @@ def alpha_for(frame, matte, rect):
     return a * keep
 
 
+def mattes(pipe, n):
+    """The matte of each of n frames, from a pipe with one for every second frame: a frame between two gets their
+    average (off by 0.05% of the picture on average, for 1/60 s), and Vision, the slow part, runs half as often."""
+    def read():
+        raw = pipe.read(W * H)
+        return np.frombuffer(raw, np.uint8).reshape(H, W) if len(raw) == W * H else None
+    here = read()
+    for i in range(n):
+        if here is None:
+            return
+        if i % 2 == 0:
+            yield here
+        else:
+            after = read()
+            if after is None and i + 1 < n:
+                return
+            yield here if after is None else cv2.addWeighted(here, 0.5, after, 0.5, 0)
+            here = after
+
+
 def build(src, fps, f_in, f_out, rect, out):
     rate = fps_value(fps)
     n = f_out - f_in
     t0, t1 = (f_in - 0.25) / rate, (f_out - 0.25) / rate
-    matte = subprocess.Popen([ensure_matter(), src, f"{t0:.6f}", f"{t1:.6f}"], stdout=subprocess.PIPE,
+    matte = subprocess.Popen([ensure_matter(), src, f"{t0:.6f}", f"{t1:.6f}", "2"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL)
     raw = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{t0:.6f}", "-i", src, "-frames:v", str(n),
                             "-vf", f"scale={W}:{H}:flags=lanczos", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                            stdout=subprocess.PIPE)
-    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}",
-                            "-r", str(fps), "-i", "-", "-c:v", "prores_ks", "-profile:v", "4444",
+    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{rect[2]}x{rect[3]}",
+                            "-r", str(fps), "-i", "-", "-vf", f"pad={W}:{H}:{rect[0]}:{rect[1]}:color=black@0", "-c:v", "prores_ks", "-profile:v", "4444",
                             "-pix_fmt", "yuva444p10le", "-alpha_bits", "16", "-vendor", "apl0", out],
                            stdin=subprocess.PIPE)
     done = 0
-    for _ in range(n):
-        fb, mb = raw.stdout.read(W * H * 3), matte.stdout.read(W * H)
-        if len(fb) < W * H * 3 or len(mb) < W * H:
+    x, y, w, h = rect                                                      # nothing outside the TV is kept, so only
+    left, top = max(0, x - PAD_PX), max(0, y - PAD_PX)                      # its part of the picture is worked on
+    crop, inner = np.s_[top:min(H, y + h + PAD_PX), left:min(W, x + w + PAD_PX)], (x - left, y - top, w, h)
+    tv = np.s_[inner[1]:inner[1] + h, inner[0]:inner[0] + w]
+    for mt in mattes(matte.stdout, n):
+        fb = raw.stdout.read(W * H * 3)
+        if len(fb) < W * H * 3:
             break
-        f = np.frombuffer(fb, np.uint8).reshape(H, W, 3)
-        mt = np.frombuffer(mb, np.uint8).reshape(H, W)
-        a8 = (alpha_for(f, mt, rect) * 255 + 0.5).astype(np.uint8)
-        if on_key(f, rect, mt):
+        f, m = np.frombuffer(fb, np.uint8).reshape(H, W, 3)[crop], mt[crop]
+        keyed = on_key(f, inner, m)
+        a8 = (alpha_for(f, m, inner, keyed)[tv] * 255 + 0.5).astype(np.uint8)
+        f = f[tv]
+        if keyed:
             f = despill(f, a8 / 255)
         enc.stdin.write(np.dstack([f * (a8 > 0)[..., None], a8]).tobytes())   # blank RGB under zero alpha: small file
         done += 1

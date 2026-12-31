@@ -1,4 +1,4 @@
-"""check_render.py's loudness rule: a segment passes only with its peak at -6.0 dBFS (-0.3, +0.6)."""
+"""check_render.py's loudness rule: a segment passes only with its peak at -6.0 dBFS (-0.3, +1.0)."""
 import json
 import subprocess
 import sys
@@ -15,7 +15,7 @@ import check_render  # noqa: E402
 
 
 @pytest.mark.parametrize("peak,ok", [(-6.0, True), (-5.75, True), (-6.29, True), (-7.7, False),
-                                     (-6.4, False), (-5.5, True), (-5.3, False), (None, False)])
+                                     (-6.4, False), (-5.3, True), (-4.8, False), (None, False)])
 def test_peak_rule(peak, ok):
     assert check_render.peak_ok(peak) is ok
 

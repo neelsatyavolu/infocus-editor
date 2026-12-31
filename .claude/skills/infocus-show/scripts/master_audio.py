@@ -113,6 +113,8 @@ def loudness(x):
 
 EDGE_S = 0.1                   # a segment's first and last moments, where the cut can click
 MAX_LIFT_DB = 6.0
+QUIET_LU = 1.5                 # how far under the loudness target a peaky take may stay (the check allows 2)
+MAX_PUSH_DB, PUSHES = 5.0, 4
 SILENT_LUFS = -60.0
 
 
@@ -139,6 +141,26 @@ def to_peak(x, peak_dbfs):
         ceiling = np.float32(10 ** (peak_dbfs / 20))
         out = np.concatenate([np.clip(out[:edge], -ceiling, ceiling), out[edge:-edge], np.clip(out[-edge:], -ceiling, ceiling)])
     return out, gain, reached
+
+
+def level_speech(raw, target, peak_dbfs):
+    """Speech brought to `target` LUFS under the ceiling. Returns (signal, trim in dB).
+    A take with sharp peaks loses part of its trim to the limiter and lands quiet (10-23-2026: -18.3 for -16, under
+    verify_render.py's floor), so it is pushed again, only until it's within QUIET_LU: more would squash the words."""
+    def at(trim):
+        return filt(raw, f"{LEVEL},volume={trim:.2f}dB,{limiter(peak_dbfs)}")
+    measured = loudness(at(0.0))
+    if measured <= SILENT_LUFS:
+        return at(0.0), 0.0
+    trim = target - measured
+    x, limit = at(trim), trim + MAX_PUSH_DB
+    for _ in range(PUSHES):
+        short = target - QUIET_LU - loudness(x)
+        if short <= 0 or trim >= limit:
+            break
+        trim = min(limit, trim + 1.5 * short + 0.2)            # the limiter takes about a third of it back
+        x = at(trim)
+    return x, trim
 
 
 def fit(x, n):
@@ -179,9 +201,7 @@ def main():
             if declipped:
                 raw = filt(raw, DECLIP)
             raw = denoise(raw)
-            measured = loudness(filt(raw, f"{LEVEL},{limiter(cfg['peak_dbfs'])}"))
-            trim = cfg["dialogue_lufs"] - measured if measured > SILENT_LUFS else 0.0
-            x = filt(raw, f"{LEVEL},volume={trim:.2f}dB,{limiter(cfg['peak_dbfs'])}")
+            x, trim = level_speech(raw, cfg["dialogue_lufs"], cfg["peak_dbfs"])
         else:
             clipped, declipped = 0.0, False
             path = expand(seg["path"], edl)

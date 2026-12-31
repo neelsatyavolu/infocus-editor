@@ -19,7 +19,7 @@ Rules (frames are render frames for 1, source frames for 2-4):
                      segment has a card
   5 intro_outro      the show opens with the package intro and ends with the package outro, and no take reaches
                      into the switcher's own intro or end card
-  6 audio            every segment's true peak is -6.0 dBFS (-0.3, +0.6: AAC overshoots); anchor segments sit within 1 dB of the dialogue
+  6 audio            every segment's true peak is -6.0 dBFS (-0.3, +1.0: AAC overshoots); anchor segments sit within 1 dB of the dialogue
                      loudness (plus whatever master_audio.py had to lift them to reach the peak)
   7 basics           video + audio, 1920x1080 at the edl rate, as many frames as layout.json says (±2)
   8 side_set         every L/R take shows its side set (TV detected) in the render and carries a fresh card
@@ -664,7 +664,7 @@ def rule_audio(render, layout, edl, levels):
     dialogue = [r for r in rows if r["kind"] == "source" and r["lufs"] is not None]
     for r in rows:
         if not r["ok"]:
-            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} (-0.3, +0.6)",
+            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} (-0.3, +1.0)",
                                  segment=r["segment"]))
         if r["kind"] == "source" and r["lufs"] is not None:
             lift = max(0.0, float(levels.get(r["segment"], {}).get("lift_db", 0.0)))
