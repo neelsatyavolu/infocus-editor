@@ -388,7 +388,7 @@ def render_chunk(job):
     mx, my = (X - tx) / s, (Y - ty) / s
     rows = np.arange(H, dtype=np.float32)[:, None]
     panel = edge_y(job["desk_lip"], np.arange(W, dtype=np.float32))[None, :] + LIP_PANEL
-    table = cv2.GaussianBlur(np.clip(rows - panel + 1, 0, 1), (0, 0), 1)[..., None]
+    table = cv2.GaussianBlur(np.clip(rows - panel + 1, 0, 1).astype(np.float32), (0, 0), 1)[..., None]    # (32-bit: speed)
 
     raw = subprocess.Popen(reader_args(path, lo, total, fps, "rgb24"), stdout=subprocess.PIPE)
     # Arms are looked for where they're used: under the table's edge, and when one anchor is moved on their own.
@@ -476,7 +476,7 @@ def render_chunk(job):
                 xs = np.arange(x0, x1, dtype=np.float32)
                 edge_rows = (edge_y(back, s * xs + tx) - ty) / s - y0
                 a = behind_table(a, arm_mask(people, a.shape, (y0, x0)) if people else None, edge_rows)
-            fg = share * (a / np.maximum(whole, 1e-4))[..., None]              # less wherever the alpha was cut since
+            fg = share if a is whole else share * (a / np.maximum(whole, 1e-4))[..., None]     # less where it was cut
             sp = job.get("split")
             mv = moving_mask(people, a.shape, (y0, x0), sp) if sp else None
             layers = [(fg, a, 0.0, 0.0)] if mv is None else [

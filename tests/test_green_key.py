@@ -153,3 +153,23 @@ def test_a_sliver_of_a_picture_is_no_trouble():
         vis[:2, :2] = 1
         share, alpha = green_key.cut_out(frame, vis, 130, False)
         assert np.isfinite(share).all() and alpha.shape == shape
+
+
+def test_nothing_in_the_keyer_turns_64_bit():
+    """Twice the memory for every step made a green-screen show's re-compositing 60% slower on the studio Mac."""
+    frame, vis = green_frame([0.5]), np.zeros((H, W), np.float32)
+    vis[300:, 800:1100] = 1
+    wide = set()
+
+    def look(call, event, _):
+        if event == "return" and call.f_code.co_filename.endswith("green_key.py"):
+            wide.update(f"{call.f_code.co_name}.{n}" for n, x in call.f_locals.items()
+                        if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.size > 10_000)
+        return look
+    sys.settrace(look)
+    try:
+        for clothes in (False, True):
+            green_key.cut_out(frame, vis, np.float64(130), clothes)
+    finally:
+        sys.settrace(None)
+    assert not wide

@@ -193,10 +193,10 @@ def cut_and_measure(a, boxes):
 def unmix(frame, a, behind):
     """Foreground colour with the old set colour taken out of semi-transparent edge pixels: C = aF + (1-a)B."""
     f = frame.astype(np.float32)
-    aa = a[..., None]
-    fg = np.where(aa > 0.05, (f - (1 - aa) * behind.astype(np.float32)) / np.maximum(aa, 0.05), f)
-    edge = (aa > 0.02) & (aa < 0.98)
-    return np.where(edge, np.clip(fg, 0, 255), f)
+    at = np.nonzero((a > 0.05) & (a < 0.98))                    # a few percent of the picture
+    aa = a[at][:, None]
+    f[at] = np.clip((f[at] - (1 - aa) * behind[at].astype(np.float32)) / aa, 0, 255)
+    return f
 
 
 def median3(a, b, c):

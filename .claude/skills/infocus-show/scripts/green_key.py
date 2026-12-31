@@ -38,7 +38,7 @@ def cut_out(frame, vis, key=None, clothes=True):
     if not (vis > 0.25).any():
         return np.zeros(frame.shape, np.float32), np.zeros(vis.shape, np.float32)
     f = frame.astype(np.float32)
-    rel = lead(frame) / max(1.0, key if key is not None else key_lead(frame))
+    rel = lead(frame) / max(1.0, float(key if key is not None else key_lead(frame)))
     small = _shrunk(frame).astype(np.float32)
     screen, table = _screen(small, rel, vis)
     if screen is None:                                          # no screen in sight: nothing to take out
@@ -53,19 +53,27 @@ def cut_out(frame, vis, key=None, clothes=True):
     own = np.clip(_green(anchor), -220, 0.5 * full)
     left = np.clip((green - own) / (full - own), 0, 1)          # how much of the screen is left in each pixel
 
-    cloth = _cloth(frame, rel, vis) if clothes else _logo(frame, rel, vis)
+    cloth = _cloth(frame, rel, vis) if clothes else _logo(frame, small, rel, vis)      # None: nobody has any green on
     left *= 1 - _surely_anchor(rel, vis, body, cloth)
     left = np.clip((left - CLEAN[0]) / (CLEAN[1] - CLEAN[0]), 0, 1)
-    shadow = _ramp(cv2.GaussianBlur(pure, (0, 0), 1.5), *SHADOW_PURE) * table \
-        * (1 - _ramp(cv2.GaussianBlur(vis, (0, 0), 2), 0.35, 0.75))
-    shadow *= 1 - cloth
-    lit = np.clip(cv2.GaussianBlur(left, (0, 0), 2) / SHADOW_LIT[1], SHADOW_LIT[0], 1)
-    left = left * (1 - shadow) + lit * shadow
-
-    share = _colour(f, left, screen, anchor, cloth) * ((1 - shadow) * (left < 1))[..., None]
     near = np.maximum(cv2.dilate((vis > 0.25).astype(np.uint8), _box(NEAR_PX)), attached(rel, vis))
     near = cv2.GaussianBlur(near.astype(np.float32), (15, 15), 0)
-    return (share * near[..., None]).astype(np.float32), ((1 - left) * near).astype(np.float32)
+    keep = near.copy()                                          # what the colour is multiplied by: none in a shadow
+    top = int(np.argmax(table[:, 0] > 0))                       # shadows fall on the table only
+    if table[top, 0] > 0:
+        first = max(0, top - 12)                                # (the blurs reach a little way up)
+        low = slice(first, None)
+        shadow = _ramp(cv2.GaussianBlur(pure[low], (0, 0), 1.5), *SHADOW_PURE) * table[low] \
+            * (1 - _ramp(cv2.GaussianBlur(vis[low], (0, 0), 2), 0.35, 0.75))
+        if cloth is not None:
+            shadow *= 1 - cloth[low]
+        lit = np.clip(cv2.GaussianBlur(left[low], (0, 0), 2) / SHADOW_LIT[1], SHADOW_LIT[0], 1)
+        left[low] += (lit - left[low]) * shadow
+        keep[low] *= 1 - shadow
+    keep *= left < 1
+    share = _colour(f, left, screen, anchor, cloth)
+    share *= keep[..., None]
+    return share, (1 - left) * near
 
 
 def spread(img, weight):
@@ -137,7 +145,7 @@ def _screen(small, rel, vis):
     past = cv2.GaussianBlur(cv2.morphologyEx(half, cv2.MORPH_CLOSE,
                                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))), (0, 0), 2)
     rows = np.flatnonzero((vis > 0.25).any(axis=1))
-    top = rows[0] + SHADOW_FROM * (rows[-1] - rows[0])
+    top = float(rows[0] + SHADOW_FROM * (rows[-1] - rows[0]))   # (a numpy number here would make everything 64-bit: slow)
     table = np.clip((np.arange(h, dtype=np.float32) - top) / 60, 0, 1)[:, None]
     at = cv2.resize(table, (1, small.shape[0]), interpolation=cv2.INTER_AREA).reshape(-1, 1, 1)
     small = small * (1 - at) + _enlarged(past, small.shape[:2]) * at
@@ -150,19 +158,25 @@ def _cloth(frame, rel, vis):
     return cv2.GaussianBlur(cv2.morphologyEx(found.astype(np.float32), cv2.MORPH_CLOSE, _box(9)), (5, 5), 0)
 
 
-def _logo(frame, rel, vis):
+def _logo(frame, small, rel, vis):
     """0..1 where a green patch well inside an anchor is their own though nobody wears green: nowhere near plain key
-    or the edge of the picture, where it's the tablecloth."""
+    or the edge of the picture, where it's the tablecloth. None when there's none, as nearly always."""
+    deep = cv2.erode(((_shrunk(vis) > 0.4) & (_shrunk(rel) < PROTECT + 0.05)).astype(np.uint8), _box(RIM_PX // SMALL - 3),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0)              # a quick look at the small picture first
+    if not (deep.any() and cv2.erode((cloth_green(small) * deep > 0).astype(np.uint8), _box(PATCH_PX // SMALL - 2)).any()):
+        return None
     inside = cv2.erode(((vis > 0.5) & (rel < PROTECT)).astype(np.uint8), _box(RIM_PX), borderType=cv2.BORDER_CONSTANT,
                        borderValue=0)
     rows, cols = np.flatnonzero(inside.any(axis=1)), np.flatnonzero(inside.any(axis=0))
+    if not len(rows):
+        return None
+    box = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))
+    green = (cloth_green(frame[box]) * inside[box] * 255).astype(np.uint8)
+    patch = cv2.GaussianBlur(cv2.morphologyEx(green, cv2.MORPH_OPEN, _box(PATCH_PX)), (5, 5), 0)
+    if not patch.any():
+        return None
     out = np.zeros(vis.shape, np.float32)
-    if len(rows):
-        box = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))
-        green = (cloth_green(frame[box]) * inside[box] * 255).astype(np.uint8)
-        if green.any():
-            patch = cv2.GaussianBlur(cv2.morphologyEx(green, cv2.MORPH_OPEN, _box(PATCH_PX)), (5, 5), 0)
-            out[box] = patch.astype(np.float32) / 255
+    out[box] = patch.astype(np.float32) / 255
     return out
 
 
@@ -174,16 +188,17 @@ def _surely_anchor(rel, vis, body, cloth):
     for px, most in ((INNER_PX, PROTECT), (CORE_PX, CLOTH_REL)):
         inside = cv2.GaussianBlur(cv2.erode(person, _box(px)).astype(np.float32), (9, 9), 0)
         keep = np.maximum(keep, inside * (1 - _ramp(rel, most - SOFT, most + SOFT)))
-    return np.maximum(keep, cloth)
+    return keep if cloth is None else np.maximum(keep, cloth)
 
 
 def _colour(f, left, screen, anchor, cloth):
     """The anchor's share of each pixel, without the screen's share or its light. Along the outline the hue comes from
     the anchor just inside it (the camera's own colour there is smeared with the screen's) and the brightness from the
     pixel, so hair and fur keep their detail."""
-    share = cv2.max(f - left[..., None] * screen, 0.0)
-    out = share.copy()
-    out[..., 1] = cv2.min(share[..., 1], (share[..., 0] + share[..., 2]) / 2)
+    out = left[..., None] * screen
+    out = cv2.max(cv2.subtract(f, out, dst=out), 0.0, dst=out)
+    share = out.copy() if cloth is not None else None
+    out[..., 1] = cv2.min(out[..., 1], (out[..., 0] + out[..., 2]) / 2)
     rim = cv2.dilate((left > 0.35).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
     edge = np.maximum(_ramp(left, 0.04, 0.3), cv2.GaussianBlur(rim.astype(np.float32), (5, 5), 0))
     at = np.nonzero((edge > 0) & (left < 1))                    # the outline only: a few percent of the picture
@@ -193,6 +208,6 @@ def _colour(f, left, screen, anchor, cloth):
     bright = np.minimum(out[at] @ LUMA, (1 - left[at]) * luma * BRIGHTER + 2)
     e = edge[at][:, None]
     out[at] = out[at] * (1 - e) + np.minimum(hue * (bright / luma)[:, None], 255) * e
-    if cloth.any():
+    if cloth is not None:
         out += (share - out) * cloth[..., None]
     return out
