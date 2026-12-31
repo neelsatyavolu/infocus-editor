@@ -301,10 +301,24 @@ def speech_runs(wav):
     return runs
 
 
+def without_repeat(before, after):
+    """`after`, a new chunk's first line, less the words `before` (the last chunk's last line) already has. None if
+    that's all of it. Only lines that overlap in time: words said twice in a row are a real stumble."""
+    if after[0] >= before[1]:
+        return after
+    plain = [[re.sub(r"[^a-z0-9]", "", w.lower()) for w in line[2].split()] for line in (before, after)]
+    n = next((n for n in range(min(map(len, plain)), 0, -1) if plain[0][-n:] == plain[1][:n]), 0)
+    if not n:
+        return after
+    rest = " ".join(after[2].split()[n:])
+    return (before[1], max(before[1], after[1]), rest) if rest else None
+
+
 def transcribe(wav, adir, total_s, chunk=120, overlap=4):
     segs = []
     t = 0.0
     while t < total_s:
+        joined = not segs                       # the first line of a later chunk still has to be joined to the last
         part = os.path.join(adir, "chunk.wav")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(t), "-t", str(chunk + overlap), "-i", wav, part], check=True)
         stem = os.path.join(adir, "chunk")
@@ -318,6 +332,12 @@ def transcribe(wav, adir, total_s, chunk=120, overlap=4):
             if t + chunk + overlap < total_s and s0 >= t + chunk + overlap / 2:
                 continue
             w = w.strip()
+            if w and not joined:
+                joined = True
+                line = without_repeat(segs[-1], (round(s0, 2), round(s1, 2), w))
+                if line is None:
+                    continue
+                s0, s1, w = line
             if w and not (segs and segs[-1][2] == w and segs[-2:-1] and segs[-2][2] == w):   # drop looping hallucinations
                 segs.append((round(s0, 2), round(s1, 2), w))
         t += chunk
