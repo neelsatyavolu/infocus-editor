@@ -14,6 +14,9 @@ from verify_render import (load_analysis, recording_view, rule_cut_in_speech, ru
 
 KINDS = ("source", "file", "placeholder")
 
+CAMS = {"M", "L", "R"}
+SLIVER = 12                    # frames of another camera at a take's edge that can only be a miscounted cut
+
 
 def problem(detail, rule="edl"):
     return {"rule": rule, "detail": detail}
@@ -70,6 +73,24 @@ def overlays(edl):
     return out
 
 
+def camera_slivers(edl, analysis):
+    """Program recording: takes that start just before, or end just after, a cut the switcher made: a frame or two of
+    the other camera would show. The message has the exact frame to use."""
+    out, shots = [], analysis.get("shots", [])
+    for s in source_segments(edl):
+        for a, b in zip(shots, shots[1:]):
+            if a["cam"] == b["cam"] or not {a["cam"], b["cam"]} <= CAMS:
+                continue
+            cut = b["start"]
+            if 0 < cut - s["in"] <= SLIVER:
+                out.append(problem(f"take '{s['id']}' starts {cut - s['in']} frame(s) before the switcher cut from "
+                                   f"{a['cam']} to {b['cam']}: use in {cut}"))
+            if 0 < s["out"] - cut <= SLIVER:
+                out.append(problem(f"take '{s['id']}' ends {s['out'] - cut} frame(s) after the switcher cut from "
+                                   f"{a['cam']} to {b['cam']}: use out {cut}"))
+    return out
+
+
 def switcher(edl, show_dir):
     out = []
     used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
@@ -77,7 +98,8 @@ def switcher(edl, show_dir):
         if rec["kind"] != "program" or rid not in used:
             continue
         try:
-            out += rule_switcher_regions(recording_view(edl, rid), load_analysis(show_dir, edl, rid))
+            view, analysis = recording_view(edl, rid), load_analysis(show_dir, edl, rid)
+            out += rule_switcher_regions(view, analysis) + camera_slivers(view, analysis)
         except FileNotFoundError:
             out.append(problem(f"{rid} was never analyzed (no analysis/{rid}/analysis.json): run analyze.py on it"))
     return out
