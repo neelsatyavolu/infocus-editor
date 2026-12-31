@@ -58,7 +58,9 @@ def _link(target: Path, link: Path) -> None:
 
 def rebuild(show: Path, out: Path, package: Path, stand_in: Callable[[Path], Any]) -> Path:
     """Write the replay job for one corpus show and return its folder (an earlier one is replaced)."""
-    show, job = show.resolve(), (out / show.name).resolve()
+    show, job = show.resolve(), out.resolve() / show.name
+    if job.is_symlink():
+        raise ValueError(f"{job} is a link: rebuilding there would delete what it points at")
     if job == show or job in show.parents or show in job.parents:
         raise ValueError(f"--out {out} is the corpus itself: rebuilding there would delete the show's recordings")
     bundled = newest_bundle(show)

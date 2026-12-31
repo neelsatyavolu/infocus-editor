@@ -289,6 +289,7 @@ def audio(path, adir):
 
 
 QUIETER_DB = 10                 # speech dips about this far under its loud parts
+STEADY_DB, FAINT_DB = 5, -40    # sound that varies less than this and is fainter than that is a room, not speech
 
 
 def speech_runs(wav):
@@ -299,8 +300,10 @@ def speech_runs(wav):
     room = db[db > -90]                                      # muted stretches are digital silence, not the room's noise
     room = room if len(room) else db
     thr = np.percentile(room, 10) + 14
-    if len(room) < len(db):                                  # muted between the lines: what's left may be all speech
-        thr = min(thr, np.percentile(room, 90) - QUIETER_DB)
+    loud = np.percentile(room, 90)
+    talking = loud > FAINT_DB or loud - np.percentile(room, 10) > STEADY_DB
+    if len(room) < len(db) and talking:                      # muted between the lines: what's left may be all speech
+        thr = min(thr, loud - QUIETER_DB)
     runs = []
     for a, b in windows(db > thr, min_len=3, max_gap=6):
         runs.append((round(a / 20, 2), round((b + 1) / 20, 2)))

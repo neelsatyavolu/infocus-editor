@@ -116,3 +116,14 @@ def test_two_good_channels_silence_and_nothing_are_left_as_they_are():
         assert y is x and wrong == ""
     y, notes = voice_polish.polish(np.zeros((SR, 2), np.float32))
     assert not y.any() and np.isfinite(notes["ess_db"])
+
+
+def test_a_thump_at_the_end_doesnt_touch_the_start():
+    x = shaped(4)
+    t = np.arange(4 * SR) / SR
+    x += (0.004 * np.sin(2 * np.pi * 50 * t))[:, None].astype(np.float32)
+    n = SR // 20
+    x[-n:] += (0.7 * np.sin(2 * np.pi * 55 * t[:n]))[:, None].astype(np.float32)
+    y, _, thump = voice_polish.calm(x)
+    assert thump > 8
+    assert np.abs(y[:SR // 10] - x[:SR // 10]).max() < 1e-3

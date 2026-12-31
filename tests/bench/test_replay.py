@@ -87,3 +87,14 @@ def test_a_bundle_from_a_run_with_no_edit_is_refused(tmp_path):
     bundle(show / "debug" / "j1-v2-zzz.tar.gz", {"brief.json": {"showDir": "/a/show", "packageDir": "/p"}})
     with pytest.raises(FileNotFoundError, match="edl.json"):
         rebuild(show, tmp_path / "out", tmp_path / "pkg", lambda p: None)
+
+
+def test_a_link_where_the_job_goes_is_refused_and_what_it_points_at_kept(tmp_path):
+    show = corpus_show(tmp_path)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/keep.txt").write_text("mine")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / show.name).symlink_to(tmp_path / "other")
+    with pytest.raises(ValueError, match="link"):
+        rebuild(show, tmp_path / "out", tmp_path / "pkg", lambda p: None)
+    assert (tmp_path / "other/keep.txt").exists()

@@ -29,3 +29,8 @@ def test_room_noise_after_a_muted_stretch_isnt_speech(tmp_path):
     x[14 * SR:16 * SR] += rng.normal(0, 0.1, 2 * SR)
     (a, b), = runs(tmp_path, x)
     assert abs(a - 14) < 0.11 and abs(b - 16) < 0.11
+
+
+def test_only_room_noise_after_a_muted_stretch_is_no_speech(tmp_path):
+    x = np.r_[np.zeros(10 * SR), np.random.default_rng(3).normal(0, 0.002, 10 * SR)]
+    assert runs(tmp_path, x) == []

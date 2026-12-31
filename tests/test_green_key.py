@@ -144,3 +144,12 @@ def test_a_frame_with_no_plain_screen_or_nobody_in_it_still_comes_back():
     assert np.isfinite(fg).all() and a[100, 150] > 0.98
     fg, a = green_key.cut_out(f, np.zeros((200, 300), np.float32), key=70, clothes=False)
     assert np.isfinite(fg).all() and a.max() == 0
+
+
+def test_a_sliver_of_a_picture_is_no_trouble():
+    for shape in ((6, 200), (200, 6), (5, 5)):
+        frame = np.zeros((*shape, 3), np.uint8) + np.uint8([40, 180, 60])
+        vis = np.zeros(shape, np.float32)
+        vis[:2, :2] = 1
+        share, alpha = green_key.cut_out(frame, vis, 130, False)
+        assert np.isfinite(share).all() and alpha.shape == shape

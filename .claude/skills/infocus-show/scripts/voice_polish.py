@@ -141,7 +141,8 @@ def _held(x, band, most_db, strength, limit_db, frames=1):
     over = np.clip((_smooth(_envelope(part), frames) - most_db) * strength, 0, limit_db)
     if over.max() <= 0:
         return x, 0.0
-    wide = np.maximum.reduce([np.roll(over, k) for k in range(-(frames // 2) - 1, frames // 2 + 2)])
+    reach = frames // 2 + 1
+    wide = np.lib.stride_tricks.sliding_window_view(np.pad(over, reach, mode="edge"), 2 * reach + 1).max(axis=1)
     wide = np.convolve(np.pad(wide, 2, mode="edge"), np.array([1, 2, 3, 2, 1]) / 9, mode="valid")    # no clicks
     at = np.arange(len(x)) / FRAME - 0.5
     down = 1 - 10 ** (-np.interp(at, np.arange(len(wide)), wide) / 20)

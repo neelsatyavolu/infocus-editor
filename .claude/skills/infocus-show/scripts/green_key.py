@@ -132,7 +132,8 @@ def _screen(small, rel, vis):
     small = _nearest_colour(small, cv2.erode(((rel > PLAIN) & (vis < 0.1)).astype(np.uint8), _box(5)))
     if small is None:
         return None, None
-    half = cv2.GaussianBlur(cv2.resize(small, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), (0, 0), 1)
+    half = tuple(max(1, n // 2) for n in small.shape[1::-1])
+    half = cv2.GaussianBlur(cv2.resize(small, half, interpolation=cv2.INTER_AREA), (0, 0), 1)
     past = cv2.GaussianBlur(cv2.morphologyEx(half, cv2.MORPH_CLOSE,
                                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))), (0, 0), 2)
     rows = np.flatnonzero((vis > 0.25).any(axis=1))

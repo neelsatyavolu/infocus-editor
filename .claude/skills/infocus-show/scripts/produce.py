@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edl_check  # noqa: E402
 from common import (SCRIPTS, card_file, card_segments, expand, foreground_file, load_edl, overlay_file,  # noqa: E402
                     package_dir, recomposite_file, recomposite_on, recomposited_takes, segment_audio, segment_source,
-                    slate_file, take_signature, theme_name)
+                    slate_file, stale_takes, take_signature, theme_name)
 from progress import write_status  # noqa: E402
 
 FOREGROUNDS = 3                               # anchor mattes made side by side
@@ -156,10 +156,14 @@ def foregrounds(steps, edl, segs):
 
 
 def recomposite(steps, edl):
-    want = {s["id"]: signature("set", take_signature(steps.show, edl, s)) for s in edl["segments"] if s["kind"] == "source"}
+    # A take on the set has its card burned in, and is cut from its camera's file at that file's offset.
+    want = {s["id"]: signature("set", take_signature(steps.show, edl, s), segment_source(edl, s),
+                               version(segment_source(edl, s)[0]), edl["fps"], steps.made.get(f"graphic {s['id']}"))
+            for s in edl["segments"] if s["kind"] == "source"}
+    stale = {i for i, _ in stale_takes(steps.show, edl)}
     plan, redone = read(steps.show / "Recomposite" / "plan.json"), recomposited_takes(steps.show, edl)
     todo = [s["id"] for s in edl["segments"] if s["id"] in want and not (
-        plan and steps.done(f"set {s['id']}", want[s["id"]], *([recomposite_file(steps.show, s)] if s["id"] in redone else [])))]
+        plan and s["id"] not in stale and steps.done(f"set {s['id']}", want[s["id"]], *([recomposite_file(steps.show, s)] if s["id"] in redone else [])))]
     if todo:
         every = len(todo) == len(want) or not plan or plan.get("abandoned")    # one take alone can't join a pass given up on
         todo = list(want) if every else todo
@@ -232,6 +236,9 @@ def script_decisions(show, edl):
         if (s.get("clipped_pct") or 0) > 1:
             add(f"The anchors' mics were too loud at the board in '{s['id']}' ({s['clipped_pct']:.0f}% clipped, repaired): "
                 "turn the gain down.", False)
+        if s.get("wiring"):
+            add(f"The anchors' sound in '{s['id']}' was repaired: {s['wiring']} in the recording. Check the cable at the "
+                "board.", False)
     return out
 
 

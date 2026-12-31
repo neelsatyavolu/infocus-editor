@@ -369,3 +369,36 @@ def test_a_set_pass_given_up_on_is_tried_again_only_when_something_changed(job):
     assert recomposited(job) == []
     edit(job, lambda e: e["segments"][1].update(seat={"scale": 1.0, "x": 0, "y": 5}))
     assert recomposited(job) == [None]                        # all of it: one take alone can't join a pass given up on
+
+
+def test_a_set_take_has_its_card_in_it_so_a_new_card_makes_it_again(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    recomposited(job)
+    source = Path(json.loads((job / "show/edl.json").read_text())["package"]) / "_Working Files/Graphics Source"
+    source.mkdir(parents=True)
+    (source / ".graphics-version").write_text("abc123")
+    assert recomposited(job) == ["club,game"]
+
+
+def test_a_set_take_is_made_again_when_its_camera_is_moved_in_time(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    recomposited(job)
+    edit(job, lambda e: e["recordings"][0]["files"][1].update(offsetFrames=12))
+    assert recomposited(job) == ["club"]
+
+
+def test_a_set_take_missing_from_the_plan_is_made_again(job):
+    edit(job, lambda e: e.update(recomposite=True))
+    recomposited(job)
+    plan = job / "show/Recomposite/plan.json"
+    was = json.loads(plan.read_text())
+    plan.write_text(json.dumps({**was, "takes": [t for t in was["takes"] if t["id"] != "game"]}))
+    assert recomposited(job) == ["game"]
+
+
+def test_producers_are_told_about_a_dead_microphone_channel(job):
+    levels = job / "show/Audio/levels.json"
+    levels.parent.mkdir(parents=True)
+    levels.write_text(json.dumps({"segments": [{"id": "open", "wiring": "channel 2 is dead"}]}))
+    said = [str(d) for d in produce.script_decisions(job / "show", json.loads((job / "show/edl.json").read_text()))]
+    assert any("channel 2 is dead" in s and "open" in s for s in said)
