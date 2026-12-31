@@ -74,7 +74,12 @@ Everything about the cut lives in one file, `edl.json`. A re-cut or a fix means 
 
 Read `brief.houseRules` before anything else. Its rules beat your own judgment, and `brief.note` (the producer's instructions for this show) beats the house rules for this edit.
 - Apply them without asking, and record each one you apply as a decision.
-- Flag a decision (`"flagged": true`) only when no rule covers it.
+- Flag a decision (`"flagged": true`) only when no rule covers it and a producer has something to decide. A flag stops the show at review, so these are recorded, never flagged:
+  - a submission that isn't in the script and wasn't read on camera (leave it out)
+  - a package graphic that looks different from what a house rule describes (plate shape, colours): the installed package is the current design
+  - a code on a flyer that the announcement doesn't ask anyone to scan (leave it off)
+  - anchors singing or joking in their own banter: the lyrics rule is about packages
+  - edge softness you had to enlarge a still to see. A fringe, halo or scrap of the old set that shows at normal size is still flagged.
 
 ## Workflow (`kind: "edit"`)
 

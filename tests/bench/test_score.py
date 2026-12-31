@@ -220,6 +220,14 @@ def test_files_joined_in_another_order_are_a_different_recording():
     assert score.recording_map(run, key)["r1"] != "r1"
 
 
+def test_cameras_listed_in_another_order_are_the_same_recording():
+    """12-09-2026: the key was made with L and R the other way round, so its cameras are listed M, R, L."""
+    def multicam(*order):
+        return [{"id": "r1", "kind": "multicam", "files": [{"path": f"src/{n}.mov", "role": r} for n, r in order]}]
+    run, key = multicam(("03", "M"), ("02", "L"), ("01", "R")), multicam(("03", "M"), ("01", "R"), ("02", "L"))
+    assert score.recording_map(run, key) == {"r1": "r1"}
+
+
 def test_a_two_letter_anchor_is_not_a_prefix_of_any_name():
     assert score._is_anchor("Om Rajan", ["Om"])
     assert score._is_anchor("Om", ["Om"])

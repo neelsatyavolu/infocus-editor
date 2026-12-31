@@ -37,10 +37,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (H, SCREENS, W, card_file, expand, foreground_file, fps_value, load_edl, overlay_file,  # noqa: E402
                     probe, recomposite_file, recomposited_takes, recording_of, stale_takes, seek_args, segment_source,
                     slate_file)
+from master_audio import true_peak_db  # noqa: E402,F401
 
 SR = 48000
 VIDEO_BITRATE = "30M"          # about what the old H.264 Master preset produced for a 1080p59.94 show
 VT_TRIES = 2
+AAC = ["-c:a", "aac", "-b:a", "320k", "-ar", str(SR)]
+AAC_OVER_DB = 0.1              # above the ceiling after encoding that's left alone
+AAC_TRIES = 5
+DIP_STEP = 480                 # samples (10 ms)
 OVERLAY_FPS = "30000/1001"
 
 
@@ -204,6 +209,51 @@ def mastered_mix(edl, show_dir, segments, total, out_wav):
                     "-c:a", "pcm_s24le", out_wav], input=mix.tobytes(), check=True)
 
 
+def decode(path):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-f", "f32le", "-ac", "2", "-ar", str(SR), "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.float32).reshape(-1, 2)
+
+
+def over_db(x, ceiling_db):
+    """How far each DIP_STEP block's true peak (4x oversampled) is above the ceiling, in dB (0 where it isn't)."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
+                          "-af", f"aresample={SR * 4}", "-f", "f32le", "-"],
+                         input=np.ascontiguousarray(x).tobytes(), capture_output=True, check=True).stdout
+    up = np.abs(np.frombuffer(raw, np.float32).reshape(-1, 2)).max(axis=1)
+    size = DIP_STEP * 4
+    blocks = np.pad(up, (0, -len(up) % size)).reshape(-1, size).max(axis=1)
+    return np.maximum(20 * np.log10(blocks + 1e-9) - ceiling_db, 0)
+
+
+def settle_peaks(wav, ceiling_db):
+    """AAC rounds some peaks up past the level they were mastered to (up to 0.9 dB). Encode the sound as the render
+    will, turn down only the moments that came out over (a dip of about 30 ms), and look again."""
+    x = decode(wav)
+    dips = np.zeros(-(-len(x) // DIP_STEP))
+    for _ in range(AAC_TRIES):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "a.m4a")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-", *AAC, out],
+                           input=np.ascontiguousarray(dipped(x, dips)).tobytes(), check=True)
+            over = over_db(decode(out)[:len(x)], ceiling_db)[:len(dips)]
+        if over.max(initial=0) <= AAC_OVER_DB:
+            break
+        dips[:len(over)] += np.where(over > AAC_OVER_DB, over, 0)
+    if dips.any():
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
+                        "-c:a", "pcm_s24le", wav], input=np.ascontiguousarray(dipped(x, dips)).tobytes(), check=True)
+
+
+def dipped(x, dips):
+    """x turned down by `dips` dB per block, each dip held one block either side and ramped over the next."""
+    if not dips.any():
+        return x
+    held = np.max([np.roll(np.pad(dips, 2), k) for k in (-1, 0, 1)], axis=0)[2:-2]
+    at = (np.arange(len(dips)) + 0.5) * DIP_STEP
+    return x * (10 ** (-np.interp(np.arange(len(x)), at, held) / 20)).astype(np.float32)[:, None]
+
+
 def encoders():
     out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
     return "h264_videotoolbox" in out
@@ -234,7 +284,7 @@ def encode(inputs, graph, wav, output, rate, total):
             cmd += args
         cmd += ["-i", wav, "-filter_complex", graph, "-map", "[vout]", "-map", f"{len(inputs)}:a",
                 *codec, "-r", rate, "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-c:a", "aac", "-b:a", "320k", "-ar", str(SR), "-movflags", "+faststart", tmp]
+                *AAC, "-movflags", "+faststart", tmp]
         r = subprocess.run(cmd, capture_output=True, text=True)
         got = video_frames(tmp) if r.returncode == 0 else -1
         if r.returncode == 0 and got == total and "Error encoding frame" not in r.stderr:
@@ -337,6 +387,7 @@ def build(show_dir, output, version=1):
     with tempfile.TemporaryDirectory() as tmp:
         wav = os.path.join(tmp, "a1.wav")
         mastered_mix(edl, show_dir, segments, total, wav)
+        settle_peaks(wav, float(edl.get("audio", {}).get("peak_dbfs", -6.0)))
         codec = encode(inputs, graph, wav, output, edl["fps"], total)
     with open(os.path.join(show_dir, "layout.json"), "w") as f:
         json.dump(layout, f, indent=1)

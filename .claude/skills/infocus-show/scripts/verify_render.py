@@ -669,7 +669,7 @@ def rule_audio(render, layout, edl, levels):
     dialogue = [r for r in rows if r["kind"] == "source" and r["lufs"] is not None]
     for r in rows:
         if not r["ok"]:
-            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} (-0.3, +1.0)",
+            failures.append(fail(6, f"peak: true peak {r['peak']} dBFS, must be {cfg['peak_dbfs']:.1f} (±0.3)",
                                  segment=r["segment"]))
         if r["kind"] == "source" and r["lufs"] is not None:
             lift = max(0.0, float(levels.get(r["segment"], {}).get("lift_db", 0.0)))
