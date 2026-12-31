@@ -179,8 +179,13 @@ def check(show_dir, anyway=False):
     must = overlays(edl) + rule_recording_range(edl)
     if anyway:
         return must
-    return (must + short_names(edl, job_roster(show_dir)) + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl) + rule_cut_in_speech(edl, show_dir)
-            + [problem(p, "heard") for p in relisten.check(edl, show_dir)])
+    return (must + only_here(edl, show_dir) + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl)
+            + rule_cut_in_speech(edl, show_dir))
+
+
+def only_here(edl, show_dir):
+    """The mistakes verify_render.py doesn't look for again: produce.py puts them in its report when it went on anyway."""
+    return short_names(edl, job_roster(show_dir)) + [problem(p, "heard") for p in relisten.check(edl, show_dir)]
 
 
 def main(argv):

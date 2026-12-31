@@ -105,3 +105,12 @@ def test_a_package_given_as_a_relative_path_is_written_in_full(tmp_path, monkeyp
     monkeypatch.chdir(tmp_path)
     job = rebuild(show, tmp_path / "out", Path("pkg"), lambda p: None)
     assert json.loads((job / "show/edl.json").read_text())["package"] == str(tmp_path / "pkg")
+
+
+def test_it_never_replaces_the_package(tmp_path):
+    pkg = tmp_path / "out/2026-01-02"
+    (pkg / "sets").mkdir(parents=True)
+    for package in (pkg, pkg / "sets"):
+        with pytest.raises(ValueError, match="package"):
+            rebuild(corpus_show(tmp_path), tmp_path / "out", package, lambda p: None)
+    assert (pkg / "sets").exists()

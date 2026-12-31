@@ -235,6 +235,8 @@ def script_decisions(show, edl):
                 add(t["flag"], True)
             elif t["id"] in here and t.get("tight"):
                 add(f"Take '{t['id']}' was framed tight, so the anchors sit a little low on the set.", False)
+    for i in relisten.unheard(edl, str(show)):
+        add(f"Take '{i}' couldn't be listened to again for mistakes: play it before it airs.", True)
     for s in (read(show / "Audio" / "levels.json") or {}).get("segments", []):
         if not s.get("reached", True):
             add(f"The sound of '{s['id']}' is nearly silent and couldn't be brought up to -6 dB.", True)
@@ -338,10 +340,10 @@ def produce_show(job, brief, run, anyway):
         print(e)
         not_made(show, str(e).splitlines()[0])
         return 2
-    # A flub let through with --anyway is no better for having been rendered.
-    flubs = [{"rule": "heard", "ruleNumber": 14, "detail": p} for p in (relisten.check(edl, str(show)) if anyway else [])]
-    report = {"pass": bool(verdict["pass"]) and not flubs, "failures": verdict["failures"] + flubs, "loudness": verdict["loudness"],
-              "decisions": script_decisions(show, edl), "view": to_view(show, edl), "seconds": steps.seconds}
+    # A flub or a short name let through with --anyway is no better for having been rendered.
+    passed_over = [{**p, "ruleNumber": 14} for p in (edl_check.only_here(edl, str(show)) if anyway else [])]
+    report = {"pass": bool(verdict["pass"]) and not passed_over, "failures": verdict["failures"] + passed_over,
+              "loudness": verdict["loudness"], "decisions": script_decisions(show, edl), "view": to_view(show, edl), "seconds": steps.seconds}
     save(show / "check" / "produce.json", report)
     summarize(report, brief["output"], time.monotonic() - started)
     return 0 if report["pass"] else 1

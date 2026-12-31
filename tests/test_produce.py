@@ -435,3 +435,18 @@ def test_a_set_take_is_made_again_when_a_graphic_over_it_is(job):
     (source / ".graphics-version").write_text("abc123")
     again, = recomposited(job)
     assert again is None or "open" in again.split(",")
+
+
+def test_a_short_name_let_through_still_fails_the_edit(job):
+    brief = json.loads((job / "brief.json").read_text())
+    (job / "brief.json").write_text(json.dumps({**brief, "roster": ["Om Rajan"]}))
+    edit(job, lambda e: e["overlays"][0]["render"].update(name1="Om"))
+    assert produce.produce(job, run=Fake(job), anyway=True) == 1
+    assert "Om Rajan" in json.loads((job / "show/check/produce.json").read_text())["failures"][-1]["detail"]
+
+
+def test_a_take_that_couldnt_be_heard_goes_to_review(job, monkeypatch):
+    monkeypatch.setattr(produce.relisten, "unheard", lambda *a: ["open"])
+    produce.produce(job, run=Fake(job))
+    made = json.loads((job / "show/check/produce.json").read_text())["decisions"]
+    assert any(d["flagged"] and "'open'" in d["detail"] for d in made)

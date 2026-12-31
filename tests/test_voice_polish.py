@@ -135,3 +135,10 @@ def test_a_thump_at_the_end_doesnt_touch_the_start():
     y, _, thump = voice_polish.calm(x)
     assert thump > 8
     assert np.abs(y[:SR // 10] - x[:SR // 10]).max() < 1e-3
+
+
+def test_a_thump_on_a_dead_channel_doesnt_make_it_live():
+    x = shaped(2)
+    x[:, 1] = 0
+    x[SR:SR + SR // 20, 1] = 0.3 * np.sin(2 * np.pi * 70 * np.arange(SR // 20) / SR)
+    assert voice_polish.live(x)[1] == "channel 2 is dead"

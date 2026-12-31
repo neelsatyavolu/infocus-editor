@@ -53,14 +53,8 @@ def flub(lines):
     return None
 
 
-def check(edl, show_dir):
-    """One sentence per take that seems to have a flub in it. `heard_ok` on a take, with its in and out, says it's fine."""
-    fps = fps_value(edl["fps"])
-    memo = os.path.join(show_dir, "check", "heard.json")
-    heard = {}
-    if os.path.exists(memo):
-        with open(memo) as f:
-            heard = json.load(f)
+def chosen(edl, show_dir):
+    """{take id: (segment, its key in heard.json, the recording's sound)}, without the ones confirmed with `heard_ok`."""
     takes = {}
     for seg in edl["segments"]:
         if seg["kind"] != "source" or seg.get("heard_ok") == [seg["in"], seg["out"]]:
@@ -70,18 +64,41 @@ def check(edl, show_dir):
                                 os.path.join(show_dir, "analysis", "audio16k.wav")) if os.path.exists(p)), None)
         if wav:
             takes[seg["id"]] = (seg, f"{rid}:{seg['in']}-{seg['out']}", wav)
+    return takes
+
+
+def remembered(show_dir):
+    try:
+        with open(os.path.join(show_dir, "check", "heard.json")) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):                # (a run stopped while writing it)
+        return {}
+
+
+def unheard(edl, show_dir):
+    """The takes whisper failed on, after check()."""
+    heard = remembered(show_dir)
+    return [i for i, (_, key, _) in chosen(edl, show_dir).items() if key not in heard]
+
+
+def check(edl, show_dir):
+    """One sentence per take that seems to have a flub in it. `heard_ok` on a take, with its in and out, says it's fine."""
+    fps = fps_value(edl["fps"])
+    memo = os.path.join(show_dir, "check", "heard.json")
+    heard, takes = remembered(show_dir), chosen(edl, show_dir)
     new = {key: (wav, seg["in"] / fps, seg["out"] / fps) for seg, key, wav in takes.values() if key not in heard}
     with ThreadPoolExecutor(WORKERS) as pool:
         found = dict(zip(new, pool.map(lambda take: listen(*take), new.values())))
     heard = {**heard, **{key: lines for key, lines in found.items() if lines is not None}}
     if new:
         os.makedirs(os.path.dirname(memo), exist_ok=True)
-        with open(memo, "w") as f:
+        with open(memo + ".tmp", "w") as f:
             json.dump(heard, f)
+        os.replace(memo + ".tmp", memo)
     out = []
     for seg, key, _ in takes.values():
         if key not in heard:
-            print(f"couldn't listen to take '{seg['id']}' again (whisper failed); check it by ear", flush=True)
+            print(f"couldn't listen to take '{seg['id']}' again (whisper failed); it goes to review", flush=True)
             continue
         why = flub(heard[key])
         if why:

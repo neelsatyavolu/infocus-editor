@@ -83,3 +83,22 @@ def test_whisper_failing_isnt_the_same_as_silence(tmp_path, monkeypatch):
         returncode = 1
     monkeypatch.setattr(relisten.subprocess, "run", lambda *a, **k: Done())
     assert relisten.listen("x.wav", 0, 1) is None
+
+
+def test_a_take_nobody_could_hear_is_named_for_review(show, monkeypatch):
+    folder, edl, _ = show
+    monkeypatch.setattr(relisten, "listen", lambda *a: None)
+    relisten.check(edl, str(folder))
+    assert relisten.unheard(edl, str(folder)) == ["close"]
+    monkeypatch.setattr(relisten, "listen", lambda *a: [])
+    relisten.check(edl, str(folder))
+    assert relisten.unheard(edl, str(folder)) == []
+
+
+@pytest.mark.parametrize("left", ["", '{"r1:600-1200": [[0, 1, "Scr'])
+def test_a_half_written_memory_of_what_was_heard_is_started_again(show, monkeypatch, left):
+    folder, edl, _ = show
+    (folder / "check").mkdir()
+    (folder / "check/heard.json").write_text(left)
+    monkeypatch.setattr(relisten, "listen", lambda *a: [(0, 1, "Scroll down.")])
+    assert len(relisten.check(edl, str(folder))) == 1

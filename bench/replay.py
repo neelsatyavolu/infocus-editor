@@ -63,6 +63,8 @@ def rebuild(show: Path, out: Path, package: Path, stand_in: Callable[[Path], Any
         raise ValueError(f"{job} is a link: rebuilding there would delete what it points at")
     if job == show or job in show.parents or show in job.parents:
         raise ValueError(f"--out {out} is the corpus itself: rebuilding there would delete the show's recordings")
+    if job == package or job in package.parents or package in job.parents:
+        raise ValueError(f"--out {out} overlaps the package: rebuilding there would delete it")
     bundled = newest_bundle(show)
     with tarfile.open(bundled) as t:
         if not {"brief.json", "show/edl.json"} <= set(t.getnames()):
