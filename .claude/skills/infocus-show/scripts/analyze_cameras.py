@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -31,6 +32,7 @@ FEEDS = ("M", "L", "R")
 MW, MH = 640, 360                  # decode size for classes and sheets (mouths come from mouth_video.swift)
 SHEET_EVERY_S = 4.0
 MOUTH_HZ = 10                      # mouth-movement samples per second inside a speech run
+READERS = 4                    # speech runs whose faces are read at once
 FROZEN_DIFF = 0.4                  # mean abs frame difference under which a feed counts as frozen (held)
 READER_RATIO = 1.3                 # one side's mouth movement must beat the other's by this to name a reader
 MIN_MOUTH = 0.3                    # ...and move at least this much (lip-gap spread x100): stillness names nobody
@@ -211,6 +213,26 @@ def load_recording(path, rid):
     return data.get("fps", "60000/1001"), rec, cams
 
 
+def listen(src, n, fps, adir):
+    """(speech runs, transcript) of the M camera's sound on the recording's timeline."""
+    wav = os.path.join(adir, "audio16k.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{int(src['offsetFrames']) / fps:.6f}", "-i", src["path"],
+                    "-t", f"{n / fps:.6f}", "-vn", "-ac", "1", "-ar", "16000", wav], check=True)
+    runs = speech_runs(wav)
+    segs = transcribe(wav, adir, n / fps)
+    with open(os.path.join(adir, "transcript.txt"), "w") as f:
+        for a, b, w in segs:
+            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
+    return runs, segs
+
+
+def speech_row(cams, segs, fps, a_s, b_s, a, b):
+    mouths, loud = mouth_scores(cams, a, b, fps), feed_loudness(cams, a, b, fps)
+    side, why = reader(mouths, loud)
+    said = " ".join(w for s0, s1, w in segs if s0 < b_s and s1 > a_s)
+    return {"start": a, "end": b, "said": said, "mouth": mouths, "loudness": loud, "reader": side, "why": why}
+
+
 def main(argv):
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -225,31 +247,18 @@ def main(argv):
         n = min(n, int(rec["frames"]))
     print(f"recording {rid}: {n} frames ({n / fps:.1f} s), cameras {', '.join(cams)}", flush=True)
     package = os.environ.get("INFOCUS_PACKAGE")
-    st, sheet_rows = scan(cams, n, fps, package)
-    feeds = feed_runs(st, fps)
-    save_sheets(sheet_rows, fps, os.path.join(adir, "sheets"))
+    with ThreadPoolExecutor(1) as pool:                      # whisper runs on the GPU while the CPU reads the picture
+        heard = pool.submit(listen, cams["M"], n, fps, adir)
+        st, sheet_rows = scan(cams, n, fps, package)
+        feeds = feed_runs(st, fps)
+        save_sheets(sheet_rows, fps, os.path.join(adir, "sheets"))
+        runs, segs = heard.result()
 
-    src = cams["M"]
-    wav = os.path.join(adir, "audio16k.wav")
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{int(src['offsetFrames']) / fps:.6f}", "-i", src["path"],
-                    "-t", f"{n / fps:.6f}", "-vn", "-ac", "1", "-ar", "16000", wav], check=True)
-    runs = speech_runs(wav)
-    segs = transcribe(wav, adir, n / fps)
-    with open(os.path.join(adir, "transcript.txt"), "w") as f:
-        for a, b, w in segs:
-            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
-
-    speech = []
-    for a_s, b_s in runs:
-        a, b = int(a_s * fps), min(n, int(b_s * fps))
-        if b - a < fps * 0.5:
-            continue
-        mouths = mouth_scores(cams, a, b, fps)
-        loud = feed_loudness(cams, a, b, fps)
-        side, why = reader(mouths, loud)
-        said = " ".join(w for s0, s1, w in segs if s0 < b_s and s1 > a_s)
-        speech.append({"start": a, "end": b, "said": said, "mouth": mouths, "loudness": loud, "reader": side,
-                       "why": why})
+    spans = [(a_s, b_s, int(a_s * fps), min(n, int(b_s * fps))) for a_s, b_s in runs]
+    spans = [r for r in spans if r[3] - r[2] >= fps * 0.5]
+    ensure_mouth_tool()
+    with ThreadPoolExecutor(READERS) as pool:
+        speech = list(pool.map(lambda r: speech_row(cams, segs, fps, *r), spans))
     result = {"recording": rid, "fps": rate, "frames": n, "cameras": cams, "feeds": feeds, "speech": speech,
               "transcript": segs}
     with open(os.path.join(adir, "multicam.json"), "w") as f:

@@ -17,6 +17,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -56,6 +57,7 @@ class Candidate:
 class Profile:
     classes: tuple[str, ...]
     every_s: float = PROFILE_EVERY_S
+    green: float = 0.0  # share of frames that are a raw green screen
 
     def share(self, cls: str) -> float:
         return self.classes.count(cls) / len(self.classes) if self.classes else 0.0
@@ -113,7 +115,7 @@ def _rel(path: Path) -> str:
 
 
 def profile_with_skill(skill_scripts: Path, package_dir: Path, run=subprocess.run) -> Callable[[Path], Profile]:
-    """The real picture profile: the skill's classifier on one frame every 2 s (editor/frame_profile.py)."""
+    """The real picture profile: the skill's classifier on a keyframe every few seconds (editor/frame_profile.py)."""
     helper = Path(__file__).with_name("frame_profile.py")
 
     def profile(path: Path) -> Profile:
@@ -123,11 +125,11 @@ def profile_with_skill(skill_scripts: Path, package_dir: Path, run=subprocess.ru
         proc = run(cmd, capture_output=True, text=True, check=False, timeout=1800,
                    env={**os.environ, "INFOCUS_PACKAGE": str(package_dir)})
         try:
-            classes = json.loads(proc.stdout.strip().splitlines()[-1])
-        except (ValueError, IndexError):
+            found = json.loads(proc.stdout.strip().splitlines()[-1])
+            return Profile(tuple(found["classes"]), found["every_s"], found["green"])
+        except (ValueError, IndexError, KeyError, TypeError):
             print(f"frame profile failed for {path.name}: {proc.stderr[-300:]}", file=sys.stderr)
-            classes = []
-        return Profile(tuple(classes))
+            return Profile(())
 
     return profile
 
@@ -140,7 +142,7 @@ class Detector:
         self._show = show_dir
         self._run = run
         self._envelope = envelope or (lambda p: audio_envelope(p, run))
-        self._profile = profile or (lambda p: Profile(()))
+        self._profile = lru_cache(maxsize=None)(profile or (lambda p: Profile(())))
         self._conform = conform_to or (lambda src, dest: conform(src, dest, run))
         self._decisions: list[dict[str, Any]] = []
         self._skipped: list[dict[str, str]] = []
@@ -240,7 +242,7 @@ class Detector:
     def _roles(self, files: list[_File], members: list[int]) -> None:
         if len(members) == 1:
             f = files[members[0]]
-            f.role = f.cand.role if f.cand.role in ("program", *CAMERAS) else "program"
+            f.role = f.cand.role if f.cand.role in ("program", *CAMERAS) else self._lone_role(f)
             self._check_portal_cameras([f] if f.role in CAMERAS else [])
             return
         auto: list[tuple[_File, Profile]] = []
@@ -275,6 +277,16 @@ class Detector:
             if not f.role:
                 f.role = "program"
                 self._flag("roles", f"Couldn't tell which camera {f.cand.name} shows; used it as a program feed")
+
+    def _lone_role(self, f: _File) -> str:
+        """One file on its own is the switcher's program, unless it's a raw green-screen two-shot: that's the M camera
+        with the others not recorded (12-11-2026), and only camera files get keyed onto the set."""
+        prof = self._profile(f.cand.local)
+        if prof.green < CLEAR_MAJORITY or prof.share("M") < CLEAR_MAJORITY or prof.looks_program():
+            return "program"
+        self._decisions.append(_decision("roles", f"{f.cand.name} is a green-screen two-shot with no other camera "
+                                                  "recorded; used it as M", False))
+        return "M"
 
     def _check_portal_cameras(self, overridden: list[_File]) -> None:
         """A producer's camera role stands unless the feed's picture clearly shows another camera (e.g. L and R

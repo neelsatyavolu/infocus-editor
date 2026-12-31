@@ -1,0 +1,198 @@
+"""produce.py: everything after the cut list, in one resumable command. The step scripts are faked here (each writes
+its output file); bench/replay.py runs the real ones on real shows."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".claude/skills/infocus-show/scripts"))
+import produce  # noqa: E402
+
+INTRO = "{PACKAGE}/03 Intro & Outro/InFocus Intro 2026.mp4"
+OUTRO = "{PACKAGE}/03 Intro & Outro/InFocus Outro 2026.mp4"
+
+
+@pytest.fixture
+def job(tmp_path):
+    pkg = tmp_path / "pkg"
+    for rel in (INTRO, OUTRO):
+        p = Path(rel.replace("{PACKAGE}", str(pkg)))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    (tmp_path / "cam.mov").touch()
+    show = tmp_path / "job" / "show"
+    show.mkdir(parents=True)
+    cams = [{"path": str(tmp_path / "cam.mov"), "role": r, "offsetFrames": 0} for r in "MLR"]
+    edl = {"show": "InFocus Show 01-02-2026", "fps": "60000/1001", "package": str(pkg),
+           "recordings": [{"id": "r1", "kind": "multicam", "frames": 9000, "files": cams}],
+           "segments": [{"id": "intro", "kind": "file", "path": INTRO},
+                        {"id": "open", "kind": "source", "recording": "r1", "cam": "M", "in": 100, "out": 600},
+                        {"id": "club", "kind": "source", "recording": "r1", "cam": "L", "in": 600, "out": 1200,
+                         "card": {"title": "Club", "points": ["Today"]}},
+                        {"id": "game", "kind": "source", "recording": "r1", "cam": "R", "in": 1200, "out": 1900,
+                         "card": {"title": "Game", "points": ["Friday"]}},
+                        {"id": "outro", "kind": "file", "path": OUTRO}],
+           "overlays": [{"id": "dual", "recording": "r1", "at": 160, "render": {"type": "dual", "duration": 5000}}]}
+    (show / "edl.json").write_text(json.dumps(edl))
+    (show.parent / "brief.json").write_text(json.dumps(
+        {"kind": "edit", "version": 1, "output": str(show.parent / "out/v1.mp4"), "poster": str(show.parent / "out/v1.jpg"),
+         "showDir": str(show)}))
+    return show.parent
+
+
+class Fake:
+    """Runs no script: records each command and writes the files the real step would."""
+
+    def __init__(self, job, failures=(), crash=None):
+        self.show, self.calls, self.failures, self.crash = job / "show", [], list(failures), crash
+
+    def __call__(self, cmd, log):
+        name = next(Path(c).stem for c in cmd if c.endswith((".py", ".mjs")))
+        only = cmd[cmd.index("--only") + 1] if "--only" in cmd else None
+        self.calls.append((name, only))
+        if name == self.crash:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)
+            Path(log).write_text("boom: the disk is full\n")
+            return 1
+        edl = json.loads((self.show / "edl.json").read_text())
+        if name == "render_graphics":
+            for i in only.split(","):
+                suffix = ".mov" if i == "dual" else " - Monitor.mov"
+                self.touch(f"Graphics/{i}{suffix}")
+        elif name == "foreground":
+            self.touch(f"Foreground/{only} - Foreground.mov")
+        elif name == "master_audio":
+            segs = [{"id": s["id"], "reached": True, "clipped_pct": 0} for s in edl["segments"]]
+            self.touch("Audio/levels.json", json.dumps({"segments": segs}))
+        elif name == "build_ffmpeg":
+            self.touch(cmd[cmd.index("--output") + 1])
+            self.touch("layout.json", json.dumps({"segments": []}))
+        elif name == "verify_render":
+            self.touch("check/verify.json", json.dumps(
+                {"pass": not self.failures, "failures": self.failures, "loudness": [{"segment": "open", "peak": -6.0, "ok": True}]}))
+            return 1 if self.failures else 0
+        elif name == "poster_pick":
+            self.touch("check/poster/candidates.json", json.dumps([{"seconds": 5.5}, {"seconds": 6.5}]))
+        elif name == "poster":
+            self.touch(cmd[-1])
+        return 0
+
+    def touch(self, rel, text="x"):
+        p = self.show / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def names(self):
+        return [n for n, _ in self.calls]
+
+
+def edit(job, change):
+    path = job / "show/edl.json"
+    edl = json.loads(path.read_text())
+    change(edl)
+    path.write_text(json.dumps(edl))
+
+
+def test_a_first_run_makes_everything_in_order(job):
+    fake = Fake(job)
+    assert produce.produce(job, run=fake) == 0
+    names = fake.names()
+    assert sorted(i for n, i in fake.calls if n == "foreground") == ["club", "game"]
+    assert names.index("build_ffmpeg") > max(names.index(n) for n in ("render_graphics", "foreground", "master_audio"))
+    assert set(names[names.index("build_ffmpeg") + 1:]) == {"check_render", "verify_render", "poster_pick"}
+    assert json.loads((job / "show/check/produce.json").read_text())["pass"] is True
+
+
+def test_a_second_run_with_nothing_changed_only_repeats_the_checks(job):
+    produce.produce(job, run=Fake(job))
+    again = Fake(job)
+    assert produce.produce(job, run=again) == 0
+    assert not {"render_graphics", "foreground", "master_audio", "build_ffmpeg"} & set(again.names())
+
+
+def test_a_changed_card_redoes_only_that_card_and_the_build(job):
+    produce.produce(job, run=Fake(job))
+    edit(job, lambda e: e["segments"][2]["card"].update(points=["Tomorrow"]))
+    fake = Fake(job)
+    produce.produce(job, run=fake)
+    assert ("render_graphics", "club") in fake.calls and "build_ffmpeg" in fake.names()
+    assert not {"foreground", "master_audio"} & set(fake.names())
+
+
+def test_a_moved_take_redoes_its_card_foreground_and_audio(job):
+    produce.produce(job, run=Fake(job))
+    edit(job, lambda e: e["segments"][3].update(out=1950))
+    fake = Fake(job)
+    produce.produce(job, run=fake)
+    assert [c for c in fake.calls if c[0] == "foreground"] == [("foreground", "game")]
+    assert ("render_graphics", "game") in fake.calls and "master_audio" in fake.names()
+
+
+def test_a_step_that_was_cut_off_is_done_again(job):
+    assert produce.produce(job, run=Fake(job, crash="foreground")) == 2
+    Fake(job).touch("Foreground/club - Foreground.mov")            # a half-written file from the killed run
+    fake = Fake(job)
+    assert produce.produce(job, run=fake) == 0
+    assert ("foreground", "club") in fake.calls and "render_graphics" not in fake.names()
+
+
+def test_a_crashed_step_is_named_with_the_end_of_its_log(job, capsys):
+    fake = Fake(job, crash="render_graphics")
+    assert produce.produce(job, run=fake) == 2
+    out = capsys.readouterr().out
+    assert "render_graphics" in out and "the disk is full" in out and "build_ffmpeg" not in fake.names()
+
+
+def test_a_cut_list_mistake_stops_before_anything_renders(job, capsys):
+    edit(job, lambda e: e["segments"][1].update(out=120))           # a 0.3 s shot
+    fake = Fake(job)
+    assert produce.produce(job, run=fake) == 1
+    assert fake.calls == [] and "shot_length" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda e: e["segments"][2].pop("card"), "club"),
+    (lambda e: e["segments"][3].update(id="club"), "twice"),
+    (lambda e: e["segments"][1].update(out=50), "open"),
+    (lambda e: e["segments"][1].update(cam="X"), "open"),
+    (lambda e: e["segments"].insert(2, {"id": "pkg", "kind": "file", "path": "/nowhere/p.mp4"}), "/nowhere/p.mp4"),
+    (lambda e: e["overlays"][0].update(at=5000), "dual"),
+])
+def test_other_cut_list_mistakes_are_caught_first(job, capsys, change, said):
+    edit(job, change)
+    fake = Fake(job)
+    assert produce.produce(job, run=fake) == 1
+    assert fake.calls == [] and said in capsys.readouterr().out
+
+
+def test_failed_checks_are_reported_and_exit_1(job, capsys):
+    bad = {"rule": "audio", "ruleNumber": 6, "segment": "open", "detail": "peak is -9"}
+    assert produce.produce(job, run=Fake(job, failures=[bad])) == 1
+    assert "peak is -9" in capsys.readouterr().out
+
+
+def test_finish_writes_the_poster_and_a_valid_result(job):
+    produce.produce(job, run=Fake(job))
+    (job / "show/decisions.json").write_text(json.dumps([{"kind": "name", "detail": "Used the roster name",
+                                                          "flagged": False}]))
+    fake = Fake(job)
+    assert produce.finish(job, poster=2, reply=None, run=fake) == 0
+    result = json.loads((job / "result.json").read_text())
+    assert ("poster", None) in fake.calls
+    assert result["checks"] == {"coversClean": True, "loudness": [{"segment": "open", "peak": -6.0, "ok": True}], "failures": []}
+    assert result["needsReview"] is False and result["decisions"][0]["kind"] == "name"
+    import jsonschema
+    schema = json.loads((Path(__file__).parent / "result.schema.json").read_text())
+    jsonschema.validate(result, schema)
+
+
+def test_finish_flags_what_the_scripts_flagged(job):
+    produce.produce(job, run=Fake(job))
+    report = job / "show/check/produce.json"
+    data = json.loads(report.read_text())
+    report.write_text(json.dumps({**data, "decisions": [{"kind": "other", "detail": "Take 'x' kept its picture",
+                                                         "flagged": True}]}))
+    produce.finish(job, poster=1, reply="Changed it.", run=Fake(job))
+    result = json.loads((job / "result.json").read_text())
+    assert result["needsReview"] is True and result["reply"] == "Changed it."

@@ -121,7 +121,6 @@ def test_separate_takes_are_separate_program_recordings(tmp_path):
     found = fs.detector(tmp_path / "show").detect([a, b])
     assert [(r["kind"], files_of(r)) for r in found.data["recordings"]] == [
         ("program", [("01.mov", "program", 0)]), ("program", [("02.mov", "program", 0)])]
-    assert fs.profiled == []  # single-file recordings need no picture profile
     assert found.decisions[-1]["detail"] == "2 recordings: r1 program, r2 program"
 
 
@@ -331,6 +330,22 @@ async def test_total_length_is_checked_across_recordings(tmp_path):
     with pytest.raises(JobFailed, match=r"Together, the recordings .*0:50"):
         await prepare_edit(Drive({"u0": b"a" * 10, "u1": b"b" * 10}), claim, JobPaths(tmp_path / "job"), run,
                            envelope=lambda p: None, profile=lambda p: Profile(()))
+
+
+@pytest.mark.parametrize("prof, role", [
+    (Profile(("M",) * 9, green=1.0), "M"),                       # 12-11-2026: only the center camera was recorded
+    (Profile(("M",) * 9), "program"),                            # a short switched pick-up of the open
+    (Profile(("M", "L", "M", "R") * 3, green=1.0), "program"),   # a switched green-screen program
+    (Profile(("L",) * 9, green=1.0), "program"),                 # a side camera alone can't be a multicam recording
+])
+def test_a_file_on_its_own_is_a_camera_only_when_it_is_a_green_two_shot(tmp_path, prof, role):
+    from editor.recordings import _File
+    file = tmp_path / "Center.mov"
+    file.touch()
+    detector = Detector(tmp_path / "show", profile=lambda p: prof)
+    one = _File(Candidate(file, file.name, "auto", 0), None)
+    detector._roles([one], [0])
+    assert one.role == role
 
 
 # ---- real files ------------------------------------------------------------------------------

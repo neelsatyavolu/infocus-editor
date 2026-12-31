@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -339,6 +340,17 @@ def save_sheets(sheet_frames, fps, sdir, cols=6, rows=5):
         sheet.save(os.path.join(sdir, f"sheet_{p // per:02d}.jpg"), quality=85)
 
 
+def listen(path, adir, dur, fps):
+    """(audio channels with signal, speech runs, transcript) of a recording's sound."""
+    wav, live = audio(path, adir)
+    runs = speech_runs(wav)
+    segs = transcribe(wav, adir, dur)
+    with open(os.path.join(adir, "transcript.txt"), "w") as f:
+        for a, b, w in segs:
+            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
+    return live, runs, segs
+
+
 def main():
     args = sys.argv[1:]
     if "--package" in args:
@@ -361,7 +373,9 @@ def main():
     n = int(v.get("nb_frames") or round(dur * fps))
     print(f"{path}: {v['width']}x{v['height']} @ {fps:.3f}, {dur:.1f} s, {n} frames", flush=True)
 
-    print("scanning picture…", flush=True)
+    print("picture, audio + transcript…", flush=True)
+    pool = ThreadPoolExecutor(1)                             # whisper runs on the GPU while the CPU reads the picture
+    heard = pool.submit(listen, path, adir, dur, fps)
     st, sheet_frames = scan_video(path, fps, n)
     shots = shots_from(st, fps)
     ovs = overlay_windows(st, fps)
@@ -375,14 +389,8 @@ def main():
             s["still"] = os.path.join(adir, "cards", f"FS_f{s['start']}.png")
             grab(path, (s["start"] + s["end"]) // 2, fps, s["still"])
 
-    print("audio + transcript…", flush=True)
-    wav, live = audio(path, adir)
-    runs = speech_runs(wav)
-    segs = transcribe(wav, adir, dur)
-    with open(os.path.join(adir, "transcript.txt"), "w") as f:
-        for a, b, w in segs:
-            f.write(f"{a:8.2f} {b:8.2f}  f{int(a * fps):6d}  {w}\n")
-
+    live, runs, segs = heard.result()
+    pool.shutdown()
     for s in shots:
         s["said"] = " ".join(w for a, b, w in segs if a < s["t1"] and b > s["t0"])
         s["restart_cue"] = bool(RESTART_CUES.search(s["said"]))

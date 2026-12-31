@@ -1,0 +1,111 @@
+"""Mistakes in edl.json that need no render to find, so produce.py can stop in a second instead of after ten minutes.
+
+    uv run --with numpy --with opencv-python --with pillow --with soundfile python edl_check.py <show_dir>
+Prints one line per problem; exit 0 = none, 1 = some.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import SCREENS, expand, load_edl, recording_of, recordings, segment_source  # noqa: E402
+from verify_render import (load_analysis, recording_view, rule_cut_in_speech, rule_intro_outro,  # noqa: E402
+                           rule_recording_range, rule_shot_length, rule_switcher_regions, source_segments)
+
+KINDS = ("source", "file", "placeholder")
+
+
+def problem(detail, rule="edl"):
+    return {"rule": rule, "detail": detail}
+
+
+def structure(edl):
+    """Missing files, unknown recordings and cameras, repeated ids, empty takes: anything the later rules assume."""
+    out, seen = [], set()
+    for item in edl["segments"] + edl.get("overlays", []):
+        if item.get("id") in seen or not item.get("id"):
+            out.append(problem(f"id {item.get('id')!r} is missing or used twice: every segment and overlay needs its own"))
+        seen.add(item.get("id"))
+    for seg in edl["segments"]:
+        if seg.get("kind") not in KINDS:
+            out.append(problem(f"{seg['id']}: kind must be one of {', '.join(KINDS)}"))
+        elif seg["kind"] == "file" and not os.path.isfile(expand(seg["path"], edl)):
+            out.append(problem(f"{seg['id']}: no file at {seg['path']}"))
+        elif seg["kind"] == "source":
+            out += take(edl, seg)
+    return out
+
+
+def take(edl, seg):
+    try:
+        path, _ = segment_source(edl, seg)
+    except RuntimeError as e:
+        return [problem(str(e))]
+    if not os.path.isfile(path):
+        return [problem(f"{seg['id']}: no recording file at {path}")]
+    if not 0 <= seg["in"] < seg["out"]:
+        return [problem(f"{seg['id']}: out ({seg['out']}) must be after in ({seg['in']})")]
+    if seg.get("cam") in SCREENS and not (seg.get("card") or {}).get("title"):
+        return [problem(f"{seg['id']} is on the {seg['cam']} set but has no card: its TV would be empty")]
+    image = (seg.get("card") or {}).get("image")
+    if image and not os.path.isfile(expand(image, edl)):
+        return [problem(f"{seg['id']}: no card image at {image}")]
+    return []
+
+
+def overlays(edl):
+    out = []
+    for o in edl.get("overlays", []):
+        try:
+            rid = recording_of(edl, o)["id"]
+        except RuntimeError as e:
+            out.append(problem(str(e)))
+            continue
+        if not any(recording_of(edl, s)["id"] == rid and s["in"] <= o["at"] < s["out"] for s in source_segments(edl)):
+            out.append(problem(f"overlay {o['id']}: frame {o['at']} of {rid} is outside every chosen take"))
+        if o.get("file") and not os.path.isfile(expand(o["file"], edl)):
+            out.append(problem(f"overlay {o['id']}: no file at {o['file']}"))
+    return out
+
+
+def switcher(edl, show_dir):
+    out = []
+    used = {recording_of(edl, s)["id"] for s in source_segments(edl)}
+    for rid, rec in recordings(edl).items():
+        if rec["kind"] != "program" or rid not in used:
+            continue
+        try:
+            out += rule_switcher_regions(recording_view(edl, rid), load_analysis(show_dir, edl, rid))
+        except FileNotFoundError:
+            out.append(problem(f"{rid} was never analyzed (no analysis/{rid}/analysis.json): run analyze.py on it"))
+    return out
+
+
+def check(show_dir):
+    """Every problem found, worst first; the later rules only run on a cut list that holds together."""
+    try:
+        edl = load_edl(show_dir)
+    except FileNotFoundError:
+        return [problem("there is no edl.json yet")]
+    except json.JSONDecodeError as e:
+        return [problem(f"edl.json isn't valid JSON: {e}")]
+    found = structure(edl)
+    if found:
+        return found
+    return (overlays(edl) + rule_intro_outro(edl) + switcher(edl, show_dir) + rule_shot_length(edl)
+            + rule_recording_range(edl) + rule_cut_in_speech(edl, show_dir))
+
+
+def main(argv):
+    if len(argv) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    found = check(argv[0])
+    for p in found:
+        print(f"{p['rule']}: {p['detail']}")
+    print("edl.json looks right" if not found else f"{len(found)} problem(s) in edl.json")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
