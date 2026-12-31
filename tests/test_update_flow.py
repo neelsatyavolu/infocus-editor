@@ -99,6 +99,7 @@ def worker(flow, *, target=None, busy=False):
     w = Worker(portal=None, version=on(flow["app"]), doctor=lambda: Health(True), run_job=None,
                update=flow["updater"].check, settings=LoopSettings(update_s=0))
     w.target_version = target
+    w._heard = True            # the Portal has answered a heartbeat, so the pin is known
     w.busy = busy
     return w
 

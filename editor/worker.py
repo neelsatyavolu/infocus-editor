@@ -22,7 +22,6 @@ STANDBY = "Linked, standby (another machine is active)."
 UNHEARD_S = 3600  # with no answer from the Portal for this long, update without knowing the version pin
 
 
-
 class RestartRequested(Exception):
     """The Portal asked for a restart (or a repair finished): exit and let launchd start us again."""
 
